@@ -2,21 +2,18 @@ import uuid
 from flask import Blueprint, request, jsonify
 import request.controlador_db as controlador_db
 import json
-from reconocimiento import orientacionImagen, verifyFaces, antiSpoofingTest
+from reconocimiento import orientacionImagen, antiSpoofingTest
 from utilities.utilidades import cv2Blob, getBrowser, readDataURL, recorteData, saveYoloCrops, stringBool
 from request.eKYC import ekycDataDTO,ekycRules, getAdminToken, getSession, getValidationMedia, getVideoToken, getRequest, getSessionStatus
 from mrz import validateMRZ, hasMRZ
-from utilities.check_result import results
+from utilities.check_result import results, OCR_MATCH_THRESHOLD, MRZ_MATCH_THRESHOLD, OCR_AVERAGE_THRESHOLD
 from lector_codigo import hasBarcode
 from request.callback_request import callbackRequest
 import hashlib
 import urllib.parse
 import os
-import request.controlador_db as controlador_db
 import requests
 import base64
-import json
-import argparse
 
 from utilities.utilidades import removeAccents
 from utilities.token_utils import token_required
@@ -516,522 +513,874 @@ def getValidationProgress():
 
   return jsonify(progress), 200
 
+class Type3PayloadError(ValueError):
+  """El cuerpo de /validation/type-3 no cumple el contrato esperado."""
+
+
+class Type3ServerError(Exception):
+  """Falta configuracion o fallo interno al preparar la validacion."""
+
+
+def _estadoBooleano(valor):
+  """Normaliza los estados que llegan del front (/document/validate usa bool)."""
+  if isinstance(valor, bool):
+    return valor
+  if isinstance(valor, (int, float)):
+    return valor == 1
+  if valor is None:
+    return False
+  texto = removeAccents(str(valor).strip())
+  return texto in ('OK', 'TRUE', '1', 'SI', 'VERDADERO', 'VERIFIED')
+
+
+def _texto(valor, nombre, requerido=True, defecto=''):
+  if valor is None:
+    if requerido:
+      raise Type3PayloadError(f"falta el campo '{nombre}'")
+    return defecto
+
+  texto = str(valor).strip()
+
+  if requerido and not texto:
+    raise Type3PayloadError(f"el campo '{nombre}' no puede estar vacio")
+
+  return texto
+
+
+def _numero(valor, nombre, defecto=0, entero=False, minimo=None, maximo=None):
+  if isinstance(valor, bool):
+    raise Type3PayloadError(f"el campo '{nombre}' debe ser numerico")
+
+  if valor is None or valor == '':
+    if defecto is None:
+      return None
+    numero = float(defecto)
+  else:
+    try:
+      numero = float(valor)
+    except (TypeError, ValueError):
+      raise Type3PayloadError(f"el campo '{nombre}' debe ser numerico")
+
+  if entero:
+    if numero != int(numero):
+      raise Type3PayloadError(f"el campo '{nombre}' debe ser un entero")
+    numero = int(numero)
+
+  if minimo is not None and numero < minimo:
+    raise Type3PayloadError(f"el campo '{nombre}' debe ser mayor o igual a {minimo}")
+
+  if maximo is not None and numero > maximo:
+    raise Type3PayloadError(f"el campo '{nombre}' debe ser menor o igual a {maximo}")
+
+  return numero
+
+
+def _jsonDefault(valor):
+  if hasattr(valor, 'item'):
+    try:
+      return valor.item()
+    except Exception:
+      pass
+
+  if hasattr(valor, 'tolist'):
+    try:
+      return valor.tolist()
+    except Exception:
+      pass
+
+  if hasattr(valor, 'isoformat'):
+    try:
+      return valor.isoformat()
+    except Exception:
+      pass
+
+  return str(valor)
+
+
+def _jsonSeguro(valor, defecto='{}'):
+  if valor is None or valor == '':
+    return defecto
+
+  if isinstance(valor, str):
+    return valor
+
+  try:
+    return json.dumps(valor, ensure_ascii=False, default=_jsonDefault)
+  except (TypeError, ValueError):
+    return defecto
+
+
+def _resolverClaveDocumento(config, tipoDocumento):
+  """Busca la clave real del JSON de pais aunque cambien acentos o mayusculas."""
+  if not isinstance(config, dict):
+    return None
+
+  if tipoDocumento in config:
+    return tipoDocumento
+
+  objetivo = removeAccents(str(tipoDocumento)).strip().upper()
+
+  for clave in config:
+    if removeAccents(str(clave)).strip().upper() == objetivo:
+      return clave
+
+  return None
+
+
+def _esOpcional(entrada):
+  return isinstance(entrada, dict) and bool(entrada.get('optional'))
+
+
+def _aplicaConfig(entrada):
+  """True si algun lado del documento declara MRZ/codigo de barras.
+
+  Soporta las dos formas historicas del JSON de pais: booleanos por lado y
+  listas [habilitado, tipo, tbr] por lado.
+  """
+  if not isinstance(entrada, dict):
+    return False
+
+  for clave, valor in entrada.items():
+    if clave in ('optional', 'mrzLetter', 'type', 'tipo'):
+      continue
+
+    if isinstance(valor, (list, tuple)):
+      if valor and bool(valor[0]):
+        return True
+    elif bool(valor):
+      return True
+
+  return False
+
+
+def _mrzJson(mrz):
+  extracted = mrz['extractedData']
+
+  return {
+    'code': mrz['code'],
+    'data': {
+      'name': mrz['data'].get('name', ''),
+      'lastName': mrz['data'].get('lastName', '')
+    },
+    'percentage': {
+      'name': mrz['percentages']['name'],
+      'lastName': mrz['percentages']['lastName']
+    },
+    'extractedData': {
+      'name': extracted.get('name', ''),
+      'lastName': extracted.get('lastName', ''),
+      'documentNumber': extracted.get('documentNumber', ''),
+      'dateOfBirth': extracted.get('dateOfBirth', ''),
+      'expirationDate': extracted.get('expirationDate', ''),
+      'nationality': extracted.get('nationality', ''),
+      'sex': extracted.get('sex', ''),
+      'mrzType': extracted.get('mrzType', '')
+    }
+  }
+
+
+def _paramsAutoritativos(idUsuario, country):
+  """Lee los parametros del firmador. Devuelve None si no hay fila o falla."""
+  query = """
+    SELECT ent.tipo_validacion, ent.porcentaje_acierto, ent.intentos_rostro
+    FROM pki_firma_electronica.firmador_pki AS fir
+    INNER JOIN pki_firma_electronica.firma_electronica_pki AS fe ON fe.id = fir.firma_electronica_id
+    INNER JOIN usuarios.usuarios AS usu ON usu.id = fe.usuario_id
+    INNER JOIN usuarios.entidades AS ent ON ent.entity_id = usu.entity_id
+    WHERE fir.id = %s
+  """
+
+  try:
+    row = controlador_db.selectValidationParams(id=idUsuario, query=query, pais=country)
+  except Exception as e:
+    logs.addLog(logs.checkLogsFile(), f"type-3 {idUsuario}: no se pudieron leer parametros: {e}")
+    return None
+
+  if not row or len(row) < 2 or row[0] is None:
+    return None
+
+  return {
+    'attendance': row[0],
+    'percent': row[1],
+    'faceTries': row[2] if len(row) > 2 else None
+  }
+
+
+def _leerType3(req):
+  """Valida y normaliza el cuerpo completo antes de tocar la base de datos."""
+  idUsuario = req.args.get('idUsuario', type=int)
+
+  if not idUsuario or idUsuario <= 0:
+    raise Type3PayloadError("el parametro 'idUsuario' es requerido y debe ser positivo")
+
+  tipo = req.args.get('tipo', type=int)
+
+  body = req.get_json(silent=True)
+
+  if not isinstance(body, dict):
+    raise Type3PayloadError('el cuerpo debe ser un JSON valido')
+
+  info = body.get('info')
+  signer = body.get('signInfo')
+  liveness = body.get('livenessTest')
+  params = body.get('params')
+  documentValidation = body.get('documentValidation')
+
+  for nombre, valor in (
+    ('info', info),
+    ('signInfo', signer),
+    ('livenessTest', liveness),
+    ('params', params),
+    ('documentValidation', documentValidation)
+  ):
+    if not isinstance(valor, dict):
+      raise Type3PayloadError(f"'{nombre}' debe ser un objeto")
+
+  nombre = _texto(signer.get('nombre'), 'signInfo.nombre')
+  apellido = _texto(signer.get('apellido'), 'signInfo.apellido')
+  documento = _texto(signer.get('documento'), 'signInfo.documento')
+  email = _texto(signer.get('correo'), 'signInfo.correo', requerido=False)
+  country = _texto(signer.get('pais'), 'signInfo.pais').upper()
+
+  if country not in controlador_db.DB_CONFIGS:
+    soportados = ', '.join(sorted(controlador_db.DB_CONFIGS))
+    raise Type3PayloadError(f"pais no soportado: {country}. Soportados: {soportados}")
+
+  try:
+    config = controlador_db.getPaisConfig(country, pais=country)
+  except ValueError as e:
+    raise Type3ServerError(str(e))
+
+  if not config:
+    raise Type3ServerError(f"no hay configuracion para el pais {country}")
+
+  tipoDocumento = removeAccents(_texto(info.get('tipoDocumento'), 'info.tipoDocumento')).strip()
+
+  mrzKey = _resolverClaveDocumento(config['mrz'], tipoDocumento)
+  barcodeKey = _resolverClaveDocumento(config['barcode'], tipoDocumento)
+
+  if mrzKey is None and barcodeKey is None:
+    raise Type3PayloadError(f"tipo de documento no soportado para {country}: {tipoDocumento}")
+
+  def _imagen(valor, nombreCampo):
+    dataUrl = _texto(valor, nombreCampo)
+
+    try:
+      array = readDataURL(dataUrl)
+    except Exception as e:
+      raise Type3PayloadError(f"no se pudo decodificar '{nombreCampo}': {e}")
+
+    if array is None:
+      raise Type3PayloadError(f"'{nombreCampo}' no es una imagen valida")
+
+    return array
+
+  arrays = {
+    'selfie': _imagen(info.get('foto_persona'), 'info.foto_persona'),
+    'front': _imagen(info.get('anverso'), 'info.anverso'),
+    'back': _imagen(info.get('reverso'), 'info.reverso')
+  }
+
+  sidesRaw = documentValidation.get('sides')
+
+  if not isinstance(sidesRaw, dict):
+    raise Type3PayloadError("falta documentValidation.sides")
+
+  frontRaw = sidesRaw.get('front')
+
+  if not isinstance(frontRaw, dict):
+    raise Type3PayloadError("falta documentValidation.sides.front")
+
+  backRaw = sidesRaw.get('back') or {}
+
+  if not isinstance(backRaw, dict):
+    raise Type3PayloadError("documentValidation.sides.back debe ser un objeto")
+
+  if tipoDocumento != 'PASAPORTE' and not backRaw:
+    raise Type3PayloadError("falta documentValidation.sides.back")
+
+  def _lado(raw, nombreLado):
+    return {
+      'code': _texto(raw.get('code'), f'{nombreLado}.code', requerido=False),
+      'country': _texto(raw.get('country'), f'{nombreLado}.country', requerido=False),
+      'countryCheck': _estadoBooleano(raw.get('countryCheck')),
+      'type': _texto(raw.get('type'), f'{nombreLado}.type', requerido=False),
+      'typeCheck': _estadoBooleano(raw.get('typeCheck')),
+      'tries': _numero(raw.get('tries'), f'{nombreLado}.tries', defecto=None, entero=True),
+      'detection': _jsonSeguro(raw.get('detection'), defecto=None) if raw.get('detection') is not None else None,
+      'isExpired': raw.get('isExpired')
+    }
+
+  sides = {
+    'front': _lado(frontRaw, 'sides.front'),
+    'back': _lado(backRaw, 'sides.back') if backRaw else {
+      'code': '', 'country': '', 'countryCheck': False, 'type': '',
+      'typeCheck': False, 'tries': None, 'detection': None, 'isExpired': None
+    }
+  }
+
+  ocrRaw = documentValidation.get('ocr') or {}
+
+  if not isinstance(ocrRaw, dict):
+    raise Type3PayloadError("'documentValidation.ocr' debe ser un objeto")
+
+  ocrData = ocrRaw.get('data') if isinstance(ocrRaw.get('data'), dict) else {}
+  ocrPercentages = ocrRaw.get('percentage') if isinstance(ocrRaw.get('percentage'), dict) else {}
+
+  ocr = {
+    'data': {
+      'name': _texto(ocrData.get('name'), 'ocr.data.name', requerido=False),
+      'lastName': _texto(ocrData.get('lastName'), 'ocr.data.lastName', requerido=False),
+      'ID': _texto(ocrData.get('ID'), 'ocr.data.ID', requerido=False)
+    },
+    'percentage': {
+      'name': _numero(ocrPercentages.get('name'), 'ocr.percentage.name', 0, minimo=0, maximo=100),
+      'lastName': _numero(ocrPercentages.get('lastName'), 'ocr.percentage.lastName', 0, minimo=0, maximo=100),
+      'ID': _numero(ocrPercentages.get('ID'), 'ocr.percentage.ID', 0, minimo=0, maximo=100)
+    }
+  }
+
+  mrzRaw = documentValidation.get('mrz') or {}
+
+  if not isinstance(mrzRaw, dict):
+    raise Type3PayloadError("'documentValidation.mrz' debe ser un objeto")
+
+  mrzCode = mrzRaw.get('code')
+
+  if mrzCode is not None and not isinstance(mrzCode, str):
+    mrzCode = str(mrzCode)
+
+  mrzData = mrzRaw.get('data') if isinstance(mrzRaw.get('data'), dict) else {}
+  mrzPercentages = mrzRaw.get('percentages') if isinstance(mrzRaw.get('percentages'), dict) else {}
+  extractedData = mrzRaw.get('extractedData') if isinstance(mrzRaw.get('extractedData'), dict) else {}
+
+  mrz = {
+    'code': mrzCode or '',
+    'data': {
+      'name': _texto(mrzData.get('name'), 'mrz.data.name', requerido=False),
+      'lastName': _texto(mrzData.get('lastName'), 'mrz.data.lastName', requerido=False)
+    },
+    'percentages': {
+      'name': _numero(mrzPercentages.get('name'), 'mrz.percentages.name', 0, minimo=0, maximo=100),
+      'lastName': _numero(mrzPercentages.get('lastName'), 'mrz.percentages.lastName', 0, minimo=0, maximo=100)
+    },
+    'extractedData': extractedData
+  }
+
+  infoData = {
+    'tipoDocumento': tipoDocumento,
+    'dispositivo': _texto(info.get('dispositivo'), 'info.dispositivo', requerido=False),
+    'navegador': _texto(info.get('navegador'), 'info.navegador', requerido=False),
+    'ip': _texto(info.get('ip'), 'info.ip', requerido=False),
+    'latitud': _texto(info.get('latitud'), 'info.latitud', requerido=False),
+    'longitud': _texto(info.get('longitud'), 'info.longitud', requerido=False),
+    'hora': _texto(info.get('hora'), 'info.hora', requerido=False),
+    'fecha': _texto(info.get('fecha'), 'info.fecha', requerido=False)
+  }
+
+  attendance = _texto(params.get('validationAttendance'), 'params.validationAttendance', requerido=False)
+  attendance = removeAccents(attendance).strip() if attendance else ''
+
+  percentRaw = params.get('validationPercent')
+  percent = None if percentRaw in (None, '') else _numero(
+    percentRaw, 'params.validationPercent', minimo=0, maximo=100)
+
+  faceTries = _numero(params.get('faceTries'), 'params.faceTries', defecto=None, entero=True)
+
+  return {
+    'idUsuario': idUsuario,
+    'tipo': tipo,
+    'country': country,
+    'documentType': tipoDocumento,
+    'signer': {
+      'nombre': nombre,
+      'apellido': apellido,
+      'documento': documento,
+      'correo': email
+    },
+    'info': infoData,
+    'arrays': arrays,
+    'liveness': {
+      'movement': _texto(liveness.get('movimiento'), 'livenessTest.movimiento', requerido=False),
+      'videoHash': _texto(liveness.get('videoHash'), 'livenessTest.videoHash', requerido=False)
+    },
+    'params': {
+      'attendance': attendance,
+      'percent': percent,
+      'faceTries': faceTries
+    },
+    'sides': sides,
+    'ocr': ocr,
+    'mrz': mrz,
+    'barcode': documentValidation.get('barcode'),
+    'face': documentValidation.get('face'),
+    'confidence': _numero(documentValidation.get('confidence'), 'documentValidation.confidence', 0),
+    'documentFace': documentValidation.get('documentFace'),
+    'times': body.get('times'),
+    'config': config,
+    'mrzKey': mrzKey,
+    'barcodeKey': barcodeKey
+  }
+
+
+def _construirChecks(datos, percent, attendance, paramsSource):
+  """Arma el diccionario de checks y el JSON persistido de forma determinista."""
+  tipoDocumento = datos['documentType']
+  config = datos['config']
+  sides = datos['sides']
+  ocr = datos['ocr']
+  mrz = datos['mrz']
+
+  checks = {}
+  checksJSON = {}
+  gates = []
+  hardChecks = []
+
+  faceCheck = _estadoBooleano(datos['face'])
+  movementCheck = _estadoBooleano(datos['liveness']['movement'])
+  antiSpoof = antiSpoofingTest(datos['arrays']['selfie'])
+
+  hardChecks.extend([faceCheck, movementCheck, antiSpoof])
+
+  checks['confidence'] = faceCheck
+  checks['movement'] = movementCheck
+  checks['antiSpoofing'] = antiSpoof
+
+  checksJSON['face_validation'] = {
+    'liveness_test': {
+      'movement': movementCheck,
+      'antiSpoofing': antiSpoof
+    },
+    'confidence_test': {
+      'confidence': datos['confidence'],
+      'value': faceCheck,
+      'documentFace': datos['documentFace']
+    }
+  }
+
+  front = sides['front']
+  frontCountryCheck = front['countryCheck']
+  frontTypeCheck = front['typeCheck']
+
+  checks['front_country'] = frontCountryCheck
+  checks['front_type'] = frontTypeCheck
+
+  frontCheck = frontCountryCheck and frontTypeCheck
+  checks['front'] = frontCheck
+  hardChecks.append(frontCheck)
+
+  checksJSON['sides_validation'] = {
+    'front': {
+      'correspond': frontCheck,
+      'code': front['code'],
+      'country': front['country'],
+      'type': front['type']
+    }
+  }
+
+  if tipoDocumento != 'PASAPORTE':
+    back = sides['back']
+    backCountryCheck = back['countryCheck']
+    backTypeCheck = back['typeCheck']
+
+    checks['back_country'] = backCountryCheck
+    checks['back_type'] = backTypeCheck
+
+    backCheck = backTypeCheck and backCountryCheck
+    checks['back'] = backCheck
+    hardChecks.append(backCheck)
+
+    checks['sides_country_confidence'] = frontCountryCheck and backCountryCheck
+    checks['sides_type_confidence'] = frontTypeCheck and backTypeCheck
+
+    checksJSON['sides_validation']['back'] = {
+      'correspond': backCheck,
+      'code': back['code'],
+      'country': back['country'],
+      'type': back['type']
+    }
+
+  checksIdentidad = []
+
+  if datos['mrzKey']:
+    entradaMrz = config['mrz'].get(datos['mrzKey']) or {}
+
+    if _aplicaConfig(entradaMrz):
+      mrzOpcional = _esOpcional(entradaMrz)
+      hayMrz = bool(mrz['code'].strip())
+
+      if hayMrz:
+        mrzCheck = validateMRZ(
+          documentType=datos['mrzKey'],
+          mrzKeys=config['mrz'],
+          mrzData=mrz['code']
+        )
+
+        checks['mrz'] = mrzCheck
+        checks['mrz_name'] = mrz['percentages']['name'] >= MRZ_MATCH_THRESHOLD
+        checks['mrz_lastname'] = mrz['percentages']['lastName'] >= MRZ_MATCH_THRESHOLD
+        checksIdentidad.append(mrzCheck)
+        if tipoDocumento != 'CEDULA DE CIUDADANIA':
+          hardChecks.append(mrzCheck)
+        checksJSON['mrz_validation'] = _mrzJson(mrz)
+      elif not mrzOpcional:
+        checks['mrz'] = False
+        checks['mrz_name'] = False
+        checks['mrz_lastname'] = False
+        checksIdentidad.append(False)
+        if tipoDocumento != 'CEDULA DE CIUDADANIA':
+          hardChecks.append(False)
+        checksJSON['mrz_validation'] = _mrzJson(mrz)
+
+  if datos['barcodeKey']:
+    entradaBarcode = config['barcode'].get(datos['barcodeKey']) or {}
+
+    if _aplicaConfig(entradaBarcode):
+      barcodeOpcional = _esOpcional(entradaBarcode)
+      barcodeRaw = datos['barcode']
+
+      if barcodeRaw is None and not barcodeOpcional:
+        checks['barcode'] = False
+        checksIdentidad.append(False)
+        if tipoDocumento != 'CEDULA DE CIUDADANIA':
+          hardChecks.append(False)
+        checksJSON['barcode_validation'] = {'barcode': barcodeRaw, 'value': False}
+      elif barcodeRaw is not None:
+        barcodeCheck = _estadoBooleano(barcodeRaw)
+        checks['barcode'] = barcodeCheck
+        checksIdentidad.append(barcodeCheck)
+        if tipoDocumento != 'CEDULA DE CIUDADANIA':
+          hardChecks.append(barcodeCheck)
+        checksJSON['barcode_validation'] = {'barcode': barcodeRaw, 'value': barcodeCheck}
+
+  if tipoDocumento == 'CEDULA DE CIUDADANIA' and checksIdentidad:
+    gates.append(any(checksIdentidad))
+
+  checks['ocr_name'] = ocr['percentage']['name'] >= OCR_MATCH_THRESHOLD
+  checks['ocr_lastname'] = ocr['percentage']['lastName'] >= OCR_MATCH_THRESHOLD
+  checks['ocr_id'] = ocr['percentage']['ID'] >= OCR_MATCH_THRESHOLD
+
+  ocrAverage = (
+    ocr['percentage']['name'] +
+    ocr['percentage']['lastName'] +
+    ocr['percentage']['ID']
+  ) / 3
+
+  checks['ocr_average'] = ocrAverage >= OCR_AVERAGE_THRESHOLD
+  hardChecks.append(checks['ocr_average'])
+
+  checksJSON['ocr_validation'] = {
+    'data': ocr['data'],
+    'percent': ocr['percentage'],
+    'average': ocrAverage
+  }
+
+  boolResult, resultState, resultPercent = results(
+    validatioAttendance=attendance,
+    percent=percent,
+    checksDict=checks
+  )
+
+  resultPercent = round(resultPercent, 2)
+
+  # hardChecks conserva la semantica historica de `test`: rostro/liveness,
+  # lados, lectores de identidad requeridos y promedio OCR. Los checks de
+  # nombre/apellido siguen pesando en el porcentaje, pero no bloquean solos.
+  allChecksPass = all(hardChecks) and all(gates)
+  final = boolResult and allChecksPass
+
+  if not final and attendance == 'AUTOMATICA':
+    resultState = 'validación fallida'
+
+  checksJSON['checks'] = checks
+  checksJSON['results_validation'] = {
+    'validation_percentage': resultPercent,
+    'state': resultState,
+    'percentage_passed': boolResult,
+    'all_checks_passed': allChecksPass,
+    'passed': final,
+    'attendance': attendance,
+    'threshold': percent,
+    'params_source': paramsSource
+  }
+  checksJSON['metadata'] = {
+    'country': datos['country'],
+    'documentType': tipoDocumento,
+    'provider': 'eFirma',
+    'schemaVersion': 1
+  }
+
+  return checksJSON, faceCheck, resultState, resultPercent, final
+
+
 @validation_bp.route('/type-3', methods=['POST'])
 @token_required
 def validate():
 
+    inicio = time.time()
+
     dataSize = request.get_data()
-    sizeBytes = len(dataSize)
-    sizeKb = sizeBytes / 1024
-    sizeKb = round(sizeKb, 2)
-
-    reqBody = request.get_json()
-
-    idUsuario = request.args.get('idUsuario')
-    idUsuario = int(idUsuario)
-    tipo = request.args.get('tipo')
-
-    info = reqBody['info']
-    signer = reqBody['signInfo']
-    livesnessT = reqBody['livenessTest']
-    params = reqBody['params']
-    documentValidation = reqBody['documentValidation']
-
-    timesRaw = reqBody['times']
-    times = json.dumps(timesRaw)
-
-    nombres = signer['nombre']
-    apellidos = signer['apellido']
-    documento = signer['documento']
-    email = signer['correo']
-    country = signer['pais']
+    sizeKb = round(len(dataSize) / 1024, 2)
+
+    try:
+      datos = _leerType3(request)
+    except Type3PayloadError as e:
+      logs.addLog(logs.checkLogsFile(), f"type-3: payload invalido: {e}")
+      return jsonify({'error': str(e)}), 400
+    except Type3ServerError as e:
+      logs.addLog(logs.checkLogsFile(), f"type-3: error de configuracion: {e}")
+      return jsonify({'error': 'No se pudo leer la configuracion de validacion'}), 500
+
+    idUsuario = datos['idUsuario']
+    country = datos['country']
+    tipoDocumento = datos['documentType']
+
+    logs.addLog(
+      logs.checkLogsFile(),
+      f"type-3 {idUsuario}: inicio pais={country} tipoDocumento={tipoDocumento}"
+    )
+
+    attendance = datos['params']['attendance']
+    percent = datos['params']['percent']
+    faceTries = datos['params']['faceTries']
+    paramsSource = 'request'
+    paramsDbFields = []
+
+    autoritativos = _paramsAutoritativos(idUsuario, country)
+
+    if autoritativos:
+      dbAttendance = removeAccents(str(autoritativos.get('attendance') or '')).strip()
+
+      if dbAttendance in ('AUTOMATICA', 'MIXTA', 'MANUAL'):
+        if attendance and attendance != dbAttendance:
+          logs.addLog(
+            logs.checkLogsFile(),
+            f"type-3 {idUsuario}: validationAttendance del request ({attendance}) "
+            f"difiere de la BD ({dbAttendance}); se usa la BD"
+          )
+        attendance = dbAttendance
+        paramsDbFields.append('attendance')
+
+      if autoritativos.get('percent') is not None:
+        try:
+          dbPercent = _numero(
+            autoritativos['percent'], 'porcentaje_acierto', minimo=0, maximo=100)
+        except Type3PayloadError:
+          dbPercent = None
+
+        if dbPercent is not None:
+          if percent is not None and percent != dbPercent:
+            logs.addLog(
+              logs.checkLogsFile(),
+              f"type-3 {idUsuario}: validationPercent del request ({percent}) "
+              f"difiere de la BD ({dbPercent}); se usa la BD"
+            )
+          percent = dbPercent
+          paramsDbFields.append('percent')
+
+      if autoritativos.get('faceTries') is not None:
+        faceTries = _numero(
+          autoritativos['faceTries'], 'intentos_rostro', defecto=None, entero=True)
+
+    if len(paramsDbFields) == 2:
+      paramsSource = 'db'
+    elif paramsDbFields:
+      paramsSource = 'mixed'
+
+    if attendance not in ('AUTOMATICA', 'MIXTA', 'MANUAL'):
+      return jsonify({
+        'error': "el parametro 'validationAttendance' debe ser AUTOMATICA, MIXTA o MANUAL"
+      }), 400
+
+    if percent is None:
+      return jsonify({'error': "falta el parametro 'validationPercent'"}), 400
+
+    try:
+      checksJSON, faceCheck, resultState, resultPercent, final = _construirChecks(
+        datos, percent, attendance, paramsSource)
+    except Type3PayloadError as e:
+      logs.addLog(logs.checkLogsFile(), f"type-3 {idUsuario}: payload invalido: {e}")
+      return jsonify({'error': str(e)}), 400
+    except Exception as e:
+      logs.addLog(logs.checkLogsFile(), f"type-3 {idUsuario}: error al evaluar checks: {e}")
+      return jsonify({'error': 'No se pudo evaluar la validacion'}), 500
+
+    checksJson = json.dumps(checksJSON, ensure_ascii=False, default=_jsonDefault)
+    times = _jsonSeguro(datos['times'])
+
+    anversoBlob = cv2Blob(datos['arrays']['front'])
+    fotoPersonaBlob = cv2Blob(datos['arrays']['selfie'])
+    reversoBlob = cv2Blob(datos['arrays']['back'])
 
-    tipoDocumento = info['tipoDocumento']
-    fotoPersona = info['foto_persona']
-    anverso = info['anverso']
-    reverso = info['reverso']
-    dispositivo = info['dispositivo']
-    navegador = info['navegador']
-    ipPublica = info['ip']
-    latitud = info['latitud']
-    longitud = info['longitud']
-    hora = info['hora']
-    fecha = info['fecha']
-
-    idCarpetaEntidad = 0
-    idCarpetaUsuario = 0
-    movementTest = livesnessT['movimiento']
-    videoHash =  livesnessT['videoHash']
-
-    validationAttendance = params['validationAttendance']
-    validationPercent = params['validationPercent']
-    validationPercent = int(validationPercent)
-    faceTries = params['faceTries']
-
-
-    # #evidencias adicionales
-    ipPrivada = controlador_db.obtenerIpPrivada()
-
-    front = documentValidation['sides']['front']
-
-
-    frontCode = front['code']
-    frontCountry = front['country']
-    frontCountryCheck = front['countryCheck']
-    frontType = front['type']
-    frontTypeCheck = front['typeCheck']
-    frontIsExpired = front['isExpired']
-    frontTries = front['tries']
-    frontDetection = front['detection']
-    # frontTries = int(frontTries) if frontTries is not None else None
-
-    back = documentValidation['sides']['back']
-
-    backCode = back['code']
-    backCountry = back['country']
-    backCountryCheck = back['countryCheck']
-    backType = back['type']
-    backTypeCheck = back['typeCheck']
-    # backIsExpired = request.form.get('back_isExpired')
-    backTries = back['tries']
-    backDetection = back['detection']
-    # backTries = int(backTries) if backTries is not None else None
-
-
-    ocr = documentValidation['ocr']
-
-    dataOcr = ocr['data']
-    percentagesOcr = ocr['percentage']
-
-    dataOCRNombre = dataOcr['name']
-    dataOCRApellido = dataOcr['lastName']
-    dataOCRDocumento = dataOcr['ID']
-
-    ocrNombre = percentagesOcr['name']
-    ocrApellido = percentagesOcr['lastName']
-    ocrDocumento = percentagesOcr['ID']
-
-    # #validacion del ocr
-    # ocrNombre = request.form.get('porcentaje_nombre_ocr')
-    # ocrApellido = request.form.get('porcentaje_apellido_ocr')
-    # ocrDocumento = request.form.get('porcentaje_documento_ocr')
-
-    # dataOCRNombre = request.form.get('nombre_ocr')
-    # dataOCRApellido = request.form.get('apellido_ocr')
-    # dataOCRDocumento = request.form.get('documento_ocr')
-
-    mrzData = documentValidation['mrz']
-
-    mrz = mrzData['code']
-    dataMrz = mrzData['data']
-    percentagesMrz = mrzData['percentages']
-
-    mrzName = dataMrz['name']
-    mrzLastname = dataMrz['lastName']
-
-    mrzNamePercent = percentagesMrz['name']
-    mrzLastnamePercent = percentagesMrz['lastName']
-
-    extractedDataMrz = mrzData['extractedData']
-
-    # mrz = request.form.get('mrz')
-    # mrzName = request.form.get('mrz_name')
-    # mrzLastname = request.form.get('mrz_lastname')
-    # mrzNamePercent = request.form.get('mrz_name_percent')
-    # mrzLastnamePercent = request.form.get('mrz_lastname_percent')
-
-    # barcode = request.form.get('codigo_barras')
-
-    barcode = documentValidation['barcode']
-
-    # if(tipoDocumento == 'CEDULA DE EXTRANJERIA'):
-      
-
-    # failed = request.form.get('failed')
-    # failedBack = request.form.get('failed_back')
-    # failedFront = request.form.get('failed_front')
-
-    face = documentValidation['face']
-
-    confidenceValue = documentValidation['confidence']
-    confidenceValue = float(confidenceValue)
-    documentFace = documentValidation['documentFace']
-
-    countryData = controlador_db.selectData(f'''
-        SELECT * FROM pki_validacion.pais as pais
-      WHERE pais.codigo = "{country}"''', ())
-
-    mrzData = json.loads(countryData[3])
-    barcodeData = json.loads(countryData[4])
-
-    #leer data url
-    fotoPersonaData = readDataURL(fotoPersona)
-    anversoData = readDataURL(anverso)
-    reversoData = readDataURL(reverso)
-
-    # anversoOrientado, documentoValido = orientacionImagen(anversoData)
-    # selfie, selfieValida = orientacionImagen(fotoPersonaData)
-
-    checkValuesDict = {}
-
-    checkValuesJSON = {}
-
-    faceValidation = {}
-
-    # isIdentical = True if(face == 'OK') else False
-
-    checkValuesDict['confidence'] = face
-
-    movementCheck = True if(movementTest == 'OK') else False
-    checkValuesDict['movement'] = movementCheck
-
-    antiSpoof = antiSpoofingTest(fotoPersonaData)
-    checkValuesDict['antiSpoofing'] = antiSpoof
-
-    test = [movementCheck, antiSpoof, face]
-
-    faceValidation['liveness_test'] = {
-      'movement': movementCheck,
-      'antiSpoofing':  antiSpoof
-    }
-
-    faceValidation['confidence_test'] = {
-      'confidence': confidenceValue,
-      'value': face,
-      'documentFace': documentFace
-    }
-
-    # faceValidation['img1_data'] = {
-    #   'faceLandmarks': landmarks['img1']
-    # }
-
-    # faceValidation['img2_data'] = {
-    #   'faceLandmarks': landmarks['img2']
-    # }
-
-    checkValuesJSON['face_validation'] = faceValidation
-
-    if(tipoDocumento != 'CEDULA DE CIUDADANIA'):
-      mrzNameCheck = True if(int(mrzNamePercent) >= 75) else False
-      checkValuesDict['mrz_name'] = mrzNameCheck
-
-      mrzLastnameCheck = True if(int(mrzLastnamePercent) >= 75) else False
-      checkValuesDict['mrz_lastname'] = mrzLastnameCheck
-
-
-    fCountryCheck = frontCountryCheck
-    checkValuesDict['front_country'] = fCountryCheck
-
-    fTypeCheck = frontTypeCheck
-    checkValuesDict['front_type'] = fTypeCheck
-
-
-    # fIsExpired = True if(frontIsExpired == 'OK') else False
-    # checkValuesDict['front_isExpired'] = fIsExpired
-    frontCheck = all([fCountryCheck, fTypeCheck])
-
-    checkValuesDict['front'] = frontCheck
-      # frontCheck = all([fCountryCheck, fTypeCheck])
-
-    checkValuesJSON['sides_validation'] = {
-      'front': {
-        'correspond': frontCheck,
-        'code': frontCode,
-        'country': frontCountry,
-        'type': frontType,
-          # 'isExpired': not fIsExpired
-      }
-    }
-
-    test.append(frontCheck)
-
-
-
-    if(tipoDocumento != 'PASAPORTE'):
-
-      bCountryCheck = backCountryCheck
-      checkValuesDict['back_country'] = bCountryCheck
-
-      bTypeCheck = backTypeCheck
-      checkValuesDict['back_type'] = bTypeCheck
-
-      # bIsExpired = True if(backIsExpired == 'OK') else False
-      # checkValuesDict['back_isExpired'] = bIsExpired
-      # backCheck = all([bTypeCheck,bCountryCheck, bIsExpired])
-
-      backCheck = all([bTypeCheck,bCountryCheck])
-      # backCheck = all([bTypeCheck])
-      checkValuesDict['back'] = backCheck
-
-      checkValuesDict['sides_country_confidence'] = True if(fCountryCheck == True  and bCountryCheck == True) else False
-      
-      checkValuesDict['sides_type_confidence'] = True if(fTypeCheck == True and bTypeCheck == True) else False
-
-      # checkValuesDict['both_sides_isExpired'] = all([fIsExpired, bIsExpired])
-
-      checkValuesJSON['sides_validation']['back'] = {
-        'correspond': backCheck,
-        'code': backCode,
-        'country': backCountry,
-        'type': backType,
-        # 'isExpired': not bIsExpired
-      }
-
-      test.append(backCheck)
-
-    checkID = []
-
-    checkHasMRZ = hasMRZ(documentType=tipoDocumento, mrzData=mrzData)
-    if(checkHasMRZ):
-      mrzCheck = validateMRZ(documentType=tipoDocumento,mrzKeys=mrzData, mrzData=mrz)
-      if(tipoDocumento != 'CEDULA DE CIUDADANIA'):
-        checkValuesDict['mrz'] = mrzCheck
-        checkValuesJSON['mrz_validation'] = {
-          'code': mrz,
-          'data': {
-            'name': mrzName,
-            'lastName': mrzLastname
-          },
-          'percentage':{
-            'name': mrzNamePercent,
-            'lastName': mrzLastnamePercent
-          },
-          'extractedData': {
-            'name': extractedDataMrz.get('name', ''),
-            'lastName': extractedDataMrz.get('lastName', ''),
-            'documentNumber': extractedDataMrz.get('documentNumber', ''),
-            'dateOfBirth': extractedDataMrz.get('dateOfBirth', ''),
-            'expirationDate': extractedDataMrz.get('expirationDate', ''),
-            'nationality': extractedDataMrz.get('nationality', ''),
-            'sex': extractedDataMrz.get('sex', ''),
-            'mrzType': extractedDataMrz.get('mrzType', '')
-          }
-        }
-
-        test.append(mrzCheck)
-      if(tipoDocumento == 'CEDULA DE CIUDADANIA'):
-        checkID.append({'type':'mrz', 'check': mrzCheck})
-
-
-    checkHasBarcode = hasBarcode(documentType=tipoDocumento, barcodeData=barcodeData)
-    if(checkHasBarcode):
-      barcodeCheck = barcode
-
-      if(barcode is not None):
-        if(tipoDocumento != "CEDULA DIGITAL"):
-          test.append(barcodeCheck)
-          checkValuesDict['barcode'] = barcodeCheck
-          checkValuesJSON['barcode_validation'] = {
-            'barcode': barcode
-          }
-
-        if(tipoDocumento == "CEDULA DIGITAL" and tipoDocumento == "CEDULA DE CIUDADANIA"):
-          checkID.append({'type':'barcode', 'check': barcodeCheck})
-
-
-    if(tipoDocumento == 'CEDULA DE CIUDADANIA'):
-
-      avaibleCode = {}
-      unavaibleCode = []
-
-      for check in checkID:
-        for key, value in check.items():
-          if(value == True):
-            avaibleCode = {'key':key, 'value':value}
-          if(value == False):
-            unavaibleCode.append({'key':key, 'value':value})
-
-      if avaibleCode and 'key' in avaibleCode and avaibleCode['key'] == 'mrz':
-        mrzNameCheck = True if(int(mrzNamePercent) >= 75) else False
-        checkValuesDict['mrz_name'] = mrzNameCheck
-        mrzLastnameCheck = True if(int(mrzLastnamePercent) >= 75) else False
-        checkValuesDict['mrz_lastname'] = mrzLastnameCheck
-
-        checkValuesDict['mrz'] = avaibleCode['value']
-
-        checkValuesJSON['mrz_validation'] = {
-          'code': mrz,
-          'data': {
-            'name': mrzName,
-            'lastName': mrzLastname
-          },
-          'percentage':{
-            'name': mrzNamePercent,
-            'lastName': mrzLastnamePercent
-          },
-          'extractedData': {
-            'name': extractedDataMrz.get('name', ''),
-            'lastName': extractedDataMrz.get('lastName', ''),
-            'documentNumber': extractedDataMrz.get('documentNumber', ''),
-            'dateOfBirth': extractedDataMrz.get('dateOfBirth', ''),
-            'expirationDate': extractedDataMrz.get('expirationDate', ''),
-            'nationality': extractedDataMrz.get('nationality', ''),
-            'sex': extractedDataMrz.get('sex', ''),
-            'mrzType': extractedDataMrz.get('mrzType', '')
-          }
-        }
-
-        test.append(avaibleCode['value'])
-
-      if avaibleCode and 'key' in avaibleCode and avaibleCode['key'] == 'barcode':
-        checkValuesDict['barcode'] = avaibleCode['value']
-        test.append(avaibleCode['value'])
-
-        checkValuesJSON['barcode_validation'] = {
-          'barcode': barcode
-        }
-
-      if(len(unavaibleCode) >= 2):
-
-        checkValuesJSON['barcode_validation'] = {
-          'barcode': barcode
-        }
-
-        test.append(False)
-
-    ocrNameCheck = True if(int(ocrNombre) >= 50) else False
-    checkValuesDict['ocr_name'] = ocrNameCheck
-    ocrLastNameCheck = True if(int(ocrApellido) >= 50) else False
-    checkValuesDict['ocr_lastname'] = ocrLastNameCheck
-    ocrIDCheck = True if(int(ocrDocumento) >= 50) else False
-    checkValuesDict['ocr_id'] = ocrIDCheck
-
-    ocrTotal = int(ocrNombre) + int(ocrApellido) + int(ocrDocumento)
-    average = ocrTotal / 3
-    ocrAverageCheck = True if(int(average) >= 51) else False
-    test.append(ocrAverageCheck)
-    checkValuesDict['ocr_average'] = ocrAverageCheck
-
-    ocrValidation = {
-      'data': {
-        'name': dataOCRNombre,
-        'lastName': dataOCRApellido,
-        'ID': dataOCRDocumento,
-      },
-      'percent': {
-        'name':ocrNombre,
-        'lastName':ocrApellido,
-        'ID':ocrDocumento
-      },
-      'average': average
-    }
-
-    checkValuesJSON['ocr_validation'] = ocrValidation
-
-
-    boolResult, resultState, resultPercent = results(validatioAttendance=validationAttendance, percent=validationPercent, checksDict=checkValuesDict)
-
-    checkValuesJSON['checks'] = checkValuesDict
-
-    checkValuesJSON['results_validation'] = {
-      'validation_percentage': resultPercent
-    }
-
-    test = all(test)
-
-    final = all([test,boolResult])
-
-    if(not final and validationAttendance == 'AUTOMATICA'):
-      resultState = 'validación fallida'
-    
-    # if(failed == 'OK'):
-
-    #   resultState = 'validación fallida'
-      
-    #   if(failedBack == '!OK'):
-    #     resultState += ' el anverso no es válido'
-    #   if(failedFront == '!OK'):
-    #     resultState += ' el reverso no es válido'
-
-    checkValuesJson = json.dumps(checkValuesJSON)
-
-    #compresiones
-
-    controlador_db.updateBodySize((sizeKb, idUsuario,))
-
-    anversoOrientado = cv2Blob(anversoData)
-    fotoPersonaBlob = cv2Blob(fotoPersonaData)
-    reversoBlob = cv2Blob(reversoData)
-
-    #tabla evidencias 
     columnasEvidencias = ('anverso_documento', 'reverso_documento', 'foto_usuario', 'estado_verificacion', 'tipo_documento')
-    tablaEvidencias = 'pki_validacion.evidencias_usuario'
-    valoresEvidencias = (anversoOrientado, reversoBlob, fotoPersonaBlob, '', '')
-    idEvidenciasUsuario = controlador_db.insertTabla(columnasEvidencias, tablaEvidencias, valoresEvidencias)
+    valoresEvidencias = (anversoBlob, reversoBlob, fotoPersonaBlob, '', tipoDocumento)
 
-    # #tabla evidencias adicionales
+    columnasEvidenciasAdicionales = ('estado_verificacion', 'dispositivo', 'navegador', 'ip_publica', 'ip_privada', 'latitud', 'longitud', 'hora', 'fecha', 'validacion_nombre_ocr', 'validacion_apellido_ocr', 'validacion_documento_ocr', 'nombre_ocr', 'apellido_ocr', 'documento_ocr', 'validacion_vida', 'id_carpeta_entidad', 'id_carpeta_usuario', 'video_hash', 'proveedor_validacion', 'mrz', 'codigo_barras', 'checks_json', 'intentos_anverso', 'intentos_reverso', 'intentos_rostro', 'deteccion_anverso', 'deteccion_reverso', 'tiempos_json')
 
-    # columnasEvidenciasAdicionales = ('estado_verificacion', 'dispositivo', 'navegador', 'ip_publica', 'ip_privada', 'latitud', 'longitud', 'hora', 'fecha', 'validacion_nombre_ocr', 'validacion_apellido_ocr', 'validacion_documento_ocr', 'nombre_ocr', 'apellido_ocr', 'documento_ocr', 'validacion_vida', 'id_carpeta_entidad', 'id_carpeta_usuario', 'proveedor_validacion', 'mrz', 'codigo_barras', 'checks_json')
-    columnasEvidenciasAdicionales = ('estado_verificacion', 'dispositivo', 'navegador', 'ip_publica', 'ip_privada', 'latitud', 'longitud', 'hora', 'fecha', 'validacion_nombre_ocr', 'validacion_apellido_ocr', 'validacion_documento_ocr', 'nombre_ocr', 'apellido_ocr', 'documento_ocr', 'validacion_vida', 'id_carpeta_entidad', 'id_carpeta_usuario', 'video_hash', 'proveedor_validacion', 'mrz', 'codigo_barras', 'checks_json', 'intentos_anverso', 'intentos_reverso', 'intentos_rostro', 'deteccion_anverso','deteccion_reverso', 'tiempos_json')
-    tablaEvidenciasAdicionales = 'pki_validacion.evidencias_adicionales'
-    valoresEvidenciasAdicionales = (resultState, dispositivo, navegador, ipPublica, ipPrivada, latitud, longitud, hora,fecha, ocrNombre, ocrApellido, ocrDocumento, dataOCRNombre, dataOCRApellido, dataOCRDocumento, movementTest, idCarpetaEntidad, idCarpetaUsuario , videoHash,'eFirma', mrz, barcode, checkValuesJson, frontTries, backTries, faceTries, frontDetection, backDetection, times)
-    print(valoresEvidenciasAdicionales)
-    # valoresEvidenciasAdicionales = (resultState, dispositivo, navegador, ipPublica, ipPrivada, latitud, longitud, hora,fecha, ocrNombre, ocrApellido, ocrDocumento, dataOCRNombre, dataOCRApellido, dataOCRDocumento, movimiento, idCarpetaEntidad, idCarpetaUsuario ,'eFirma', mrz, barcode, checkValuesJson)
-    idEvidenciasAdicionales = controlador_db.insertTabla(columnasEvidenciasAdicionales, tablaEvidenciasAdicionales, valoresEvidenciasAdicionales)
+    valoresEvidenciasAdicionales = (
+      resultState,
+      datos['info']['dispositivo'],
+      datos['info']['navegador'],
+      datos['info']['ip'],
+      controlador_db.obtenerIpPrivada(),
+      datos['info']['latitud'],
+      datos['info']['longitud'],
+      datos['info']['hora'],
+      datos['info']['fecha'],
+      datos['ocr']['percentage']['name'],
+      datos['ocr']['percentage']['lastName'],
+      datos['ocr']['percentage']['ID'],
+      datos['ocr']['data']['name'],
+      datos['ocr']['data']['lastName'],
+      datos['ocr']['data']['ID'],
+      datos['liveness']['movement'],
+      0,
+      0,
+      datos['liveness']['videoHash'] or '',
+      'eFirma',
+      datos['mrz']['code'] or '',
+      datos['barcode'],
+      checksJson,
+      datos['sides']['front']['tries'],
+      datos['sides']['back']['tries'],
+      faceTries,
+      datos['sides']['front']['detection'],
+      datos['sides']['back']['detection'],
+      times
+    )
 
     columnasDocumentoUsuario = ('nombres', 'apellidos', 'numero_documento', 'tipo_documento', 'email', 'id_evidencias', 'id_evidencias_adicionales', 'id_usuario_efirma')
-    tablaDocumento = 'pki_validacion.documento_usuario'
-    valoresDocumento = (nombres, apellidos, documento, tipoDocumento, email, idEvidenciasUsuario, idEvidenciasAdicionales, idUsuario)
-    documentoUsuarioId = controlador_db.insertTabla(columnasDocumentoUsuario, tablaDocumento, valoresDocumento)
 
-    
+    callbackData = None
+    callbackReady = False
 
-    callbackData =  controlador_db.selectCallback(idUsuario,"""SELECT ent.validacion_callback, usu.clave_api,firmador.firma_electronica_id FROM usuarios.usuarios As usu 
-      INNER JOIN usuarios.entidades AS ent  ON usu.entity_id = ent.entity_id 
-      INNER JOIN pki_firma_electronica.firma_electronica_pki AS firma ON  firma.usuario_id = usu.id 
-      INNER JOIN pki_firma_electronica.firmador_pki AS firmador ON firmador.firma_electronica_id = firma.id 
-      WHERE firmador.id = ?""")
-    
+    if datos['tipo'] is not None:
+      try:
+        callbackData = controlador_db.selectCallback(
+          idUsuario,
+          """SELECT ent.validacion_callback, usu.clave_api, firmador.firma_electronica_id FROM usuarios.usuarios As usu
+            INNER JOIN usuarios.entidades AS ent  ON usu.entity_id = ent.entity_id
+            INNER JOIN pki_firma_electronica.firma_electronica_pki AS firma ON  firma.usuario_id = usu.id
+            INNER JOIN pki_firma_electronica.firmador_pki AS firmador ON firmador.firma_electronica_id = firma.id
+            WHERE firmador.id = ?""",
+          pais=country
+        )
+      except Exception as e:
+        logs.addLog(logs.checkLogsFile(), f"type-3 {idUsuario}: fallo al leer callback: {e}")
 
-    idFirma = callbackData[2]
+      if callbackData and len(callbackData) >= 3 and callbackData[0] and callbackData[2] is not None:
+        try:
+          idFirma = int(callbackData[2])
+          callbackReady = True
+        except (TypeError, ValueError):
+          logs.addLog(
+            logs.checkLogsFile(),
+            f"type-3 {idUsuario}: callback omitido, idFirma invalido: {callbackData[2]!r}"
+          )
+      else:
+        logs.addLog(
+          logs.checkLogsFile(),
+          f"type-3 {idUsuario}: callback omitido, no hay configuracion de callback"
+        )
+    else:
+      logs.addLog(
+        logs.checkLogsFile(),
+        f"type-3 {idUsuario}: parametro 'tipo' ausente, callback omitido"
+      )
 
-    callbackRequest([callbackData[0], callbackData[1]], {
-      'claveApi':callbackData[1],
-      'estadoValidacion': resultState,
-      'porcentajeValidacion': resultPercent,
-      'tipoValidacion': int(tipo),
-      'idFirma': int(idFirma),
-      'idFirmador': int(idUsuario),
-      'idValidacion': documentoUsuarioId,
-      'nombre': nombres,
-      'apellido': apellidos,
-      'documento': documento,
-      'tipo': tipoDocumento,
-      'parametrosValidacion': checkValuesJSON,
-      'enlaceFirma': f'https://honducert.firma.e-custodia.com/mostrar_validacion?idUsuario={idUsuario}'
-    })
+    try:
+      ids = controlador_db.insertMultiple([
+        (columnasEvidencias, 'pki_validacion.evidencias_usuario', valoresEvidencias),
+        (columnasEvidenciasAdicionales, 'pki_validacion.evidencias_adicionales', valoresEvidenciasAdicionales),
+        (columnasDocumentoUsuario, 'pki_validacion.documento_usuario', lambda idsPrevios: (
+          datos['signer']['nombre'],
+          datos['signer']['apellido'],
+          datos['signer']['documento'],
+          tipoDocumento,
+          datos['signer']['correo'],
+          idsPrevios[0],
+          idsPrevios[1],
+          idUsuario
+        ))
+      ], pais=country)
+    except Exception as e:
+      logs.addLog(logs.checkLogsFile(), f"type-3 {idUsuario}: fallo al guardar la validacion: {e}")
+      return jsonify({'error': 'No se pudo guardar la validacion'}), 500
 
-    # Guardado de recortes YOLO al final de la validacion, igual que el lote:
-    # deteccion en proceso sobre la imagen ORIGINAL ya decodificada, mismas
-    # coordenadas 'all' y mismo RECORTES_DIR. Si falla no debe alterar el
-    # resultado de la validacion, solo queda registrado en logs.
+    if len(ids) != 3 or any(not idFila for idFila in ids):
+      logs.addLog(
+        logs.checkLogsFile(),
+        f"type-3 {idUsuario}: ids invalidos al guardar: {ids}"
+      )
+      return jsonify({'error': 'No se pudo guardar la validacion'}), 500
+
+    documentoUsuarioId = ids[2]
+
+    try:
+      controlador_db.updateBodySize((sizeKb, idUsuario), country)
+    except Exception as e:
+      logs.addLog(logs.checkLogsFile(), f"type-3 {idUsuario}: no se pudo actualizar el peso: {e}")
+
+    if callbackReady:
+      try:
+        callbackRequest([callbackData[0], callbackData[1]], {
+          'claveApi': callbackData[1],
+          'estadoValidacion': resultState,
+          'porcentajeValidacion': resultPercent,
+          'tipoValidacion': int(datos['tipo']),
+          'idFirma': idFirma,
+          'idFirmador': int(idUsuario),
+          'idValidacion': documentoUsuarioId,
+          'nombre': datos['signer']['nombre'],
+          'apellido': datos['signer']['apellido'],
+          'documento': datos['signer']['documento'],
+          'tipo': tipoDocumento,
+          'parametrosValidacion': checksJSON,
+          'enlaceFirma': f'https://honducert.firma.e-custodia.com/mostrar_validacion?idUsuario={idUsuario}'
+        })
+      except Exception as e:
+        logs.addLog(logs.checkLogsFile(), f"type-3 {idUsuario}: fallo la callback: {e}")
+
     if tipoDocumento != 'PASAPORTE':
       try:
-        yoloLabelsRow = controlador_db.selectData(
-          'SELECT yolo_labels FROM pki_validacion.pais as pais WHERE pais.codigo = %s',
-          (country.upper(),))
+        labelsPais = datos['config']['yoloLabels']
 
-        if yoloLabelsRow:
-          labelsPais = [l.strip() for l in str(yoloLabelsRow[0]).upper().split(',') if l.strip()]
+        if labelsPais:
           sidesDetectadas, _ = detectarLadosParaRecorte(
-            {'front': anversoData, 'back': reversoData}, labelsPais, country.upper())
+            {'front': datos['arrays']['front'], 'back': datos['arrays']['back']},
+            labelsPais,
+            country
+          )
           recorteResult = persistirRecortes(
-            sidesDetectadas, country.upper(), int(idUsuario), RECORTES_DIR,
+            sidesDetectadas, country, int(idUsuario), RECORTES_DIR,
             contexto=f"type-3 {idUsuario}")
 
           if recorteResult['archivos']:
-            logs.addLog(logs.checkLogsFile(),
-                        f"type-3 {idUsuario}: {len(recorteResult['archivos'])} recortes en "
-                        f"{os.path.join(RECORTES_DIR, country.upper(), str(idUsuario))}")
+            logs.addLog(
+              logs.checkLogsFile(),
+              f"type-3 {idUsuario}: {len(recorteResult['archivos'])} recortes en "
+              f"{os.path.join(RECORTES_DIR, country, str(idUsuario))}"
+            )
       except Exception as e:
         logs.addLog(logs.checkLogsFile(), f"type-3 {idUsuario}: no se guardaron recortes: {e}")
 
     try:
-        delete_progress(idUsuario, country=country)
+      delete_progress(idUsuario, country=country)
     except Exception as e:
-        logs.addLog(logs.checkLogsFile(), f"Error al eliminar el progreso de validación: {str(e)}")
+      logs.addLog(logs.checkLogsFile(), f"type-3 {idUsuario}: error al eliminar el progreso: {e}")
 
-    return jsonify({"idValidacion":documentoUsuarioId, "idUsuario":idUsuario, "coincidenciaDocumentoRostro":face, "estadoVerificacion":resultState})
+    logs.addLog(
+      logs.checkLogsFile(),
+      f"type-3 {idUsuario}: fin idValidacion={documentoUsuarioId} estado={resultState} "
+      f"porcentaje={resultPercent} duracion={round(time.time() - inicio, 2)}s"
+    )
+
+    return jsonify({
+      "idValidacion": documentoUsuarioId,
+      "idUsuario": idUsuario,
+      "coincidenciaDocumentoRostro": faceCheck,
+      "estadoVerificacion": resultState
+    })
 
 
 @validation_bp.route('/standalone', methods=['POST'])
@@ -1295,7 +1644,7 @@ def standoleValidation():
 
   ocrTotal = int(ocrNombre) + int(ocrApellido) + int(ocrDocumento)
   average = ocrTotal / 3
-  ocrAverageCheck = True if(int(average) >= 75) else False
+  ocrAverageCheck = True if(int(average) >= 51) else False
   test.append(ocrAverageCheck)
   checkValuesDict['ocr_average'] = ocrAverageCheck
 
@@ -1351,20 +1700,20 @@ def standoleValidation():
 
   #tabla evidencias 
   columnasEvidencias = ('anverso_documento', 'reverso_documento', 'foto_usuario', 'estado_verificacion', 'tipo_documento')
-  tablaEvidencias = 'evidencias_usuario'
+  tablaEvidencias = 'pki_validacion.evidencias_usuario'
   valoresEvidencias = (anversoOrientado, reversoBlob, fotoPersonaBlob, '', '')
   idEvidenciasUsuario = controlador_db.insertTabla(columnasEvidencias, tablaEvidencias, valoresEvidencias)
 
-  columnasEvidenciasAdicionales = ('estado_verificacion', 'dispositivo', 'navegador', 'ip_publica', 'ip_privada', 'latitud', 'longitud', 'hora', 'fecha', 'validacion_nombre_ocr', 'validacion_apellido_ocr', 'validacion_documento_ocr', 'nombre_ocr', 'apellido_ocr', 'documento_ocr', 'validacion_vida', 'id_carpeta_entidad', 'id_carpeta_usuario', 'video_hash', 'proveedor_validacion', 'mrz', 'codigo_barras', 'checks_json', 'intentos_anverso', 'intentos_reverso', 'intentos_rostro')
-  tablaEvidenciasAdicionales = 'evidencias_adicionales'
-  valoresEvidenciasAdicionales = (resultState, dispositivo, navegador, ipPublica, ipPrivada, latitud, longitud, hora,fecha, ocrNombre, ocrApellido, ocrDocumento, dataOCRNombre, dataOCRApellido, dataOCRDocumento, movimiento, idCarpetaEntidad, idCarpetaUsuario , videoHash,'eFirma', mrz, barcode, checkValuesJson, frontTries, backTries, faceTries)
+  columnasEvidenciasAdicionales = ('estado_verificacion', 'dispositivo', 'navegador', 'ip_publica', 'ip_privada', 'latitud', 'longitud', 'hora', 'fecha', 'validacion_nombre_ocr', 'validacion_apellido_ocr', 'validacion_documento_ocr', 'nombre_ocr', 'apellido_ocr', 'documento_ocr', 'validacion_vida', 'id_carpeta_entidad', 'id_carpeta_usuario', 'video_hash', 'proveedor_validacion', 'mrz', 'codigo_barras', 'checks_json', 'intentos_anverso', 'intentos_reverso', 'intentos_rostro', 'deteccion_anverso', 'deteccion_reverso', 'tiempos_json')
+  tablaEvidenciasAdicionales = 'pki_validacion.evidencias_adicionales'
+  valoresEvidenciasAdicionales = (resultState, dispositivo, navegador, ipPublica, ipPrivada, latitud, longitud, hora,fecha, ocrNombre, ocrApellido, ocrDocumento, dataOCRNombre, dataOCRApellido, dataOCRDocumento, movimiento, idCarpetaEntidad, idCarpetaUsuario , videoHash,'eFirma', mrz, barcode, checkValuesJson, frontTries, backTries, faceTries, None, None, None)
   idEvidenciasAdicionales = controlador_db.insertTabla(columnasEvidenciasAdicionales, tablaEvidenciasAdicionales, valoresEvidenciasAdicionales)
 
   #aqui debemos actualizar los indices y el tipo documento
 
   documentoUsuarioColumns = ('nombres', 'apellidos', 'numero_documento', 'tipo_documento', 'email', 'id_evidencias', 'id_evidencias_adicionales', 'id_usuario', 'tipo_validacion')
   documentoValues = (nombres, apellidos, documento, tipoDocumento, email, idEvidenciasUsuario, idEvidenciasAdicionales, userHash, tipoValidacion)
-  documentoUsuarioId = controlador_db.insertTabla(documentoUsuarioColumns, 'documento_usuario', documentoValues)
+  documentoUsuarioId = controlador_db.insertTabla(documentoUsuarioColumns, 'pki_validacion.documento_usuario', documentoValues)
 
   callbackData =  controlador_db.selectCallback(idUsuario, 'SELECT usu.clave_api FROM usuarios.usuarios as usu WHERE usu.id = ?')
 
@@ -1414,10 +1763,10 @@ def revalidacion():
   lastnamePercentage = True if int(ocrPercentages['lastName']) >= 50 else False
   checkValuesDict['ocrLastname'] = lastnamePercentage
 
-  ocrTotal = int(idPercentage) + int(namePercentage) + int(lastnamePercentage)
+  ocrTotal = int(ocrPercentages['ID']) + int(ocrPercentages['name']) + int(ocrPercentages['lastName'])
   average = ocrTotal / 3
   print(average)
-  ocrAverageCheck = True if(int(average) >= 75) else False
+  ocrAverageCheck = True if(int(average) >= 51) else False
   # test.append(ocrAverageCheck)
   checkValuesDict['ocrAverage'] = ocrAverageCheck
 

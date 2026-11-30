@@ -1,6 +1,7 @@
 import pymysql
 import ssl
 import base64
+import json
 import socket
 import requests
 import utilities.logs as logs
@@ -341,6 +342,80 @@ def insertTabla(columns: tuple, table: str, values: tuple, pais=None):
         logsPath = logs.checkLogsFile()
         logs.writeLogs(logsPath, f"Error en tabla {table}: {e}")
         return 0
+
+def getPaisConfig(codigo, pais=None):
+  """Lee en una sola consulta la configuracion del pais.
+
+  Devuelve {'mrz': dict, 'barcode': dict, 'yoloLabels': list[str]} o None si
+  el pais no tiene fila. Lanza ValueError si el JSON guardado es invalido.
+  """
+  try:
+    row = selectData(
+      'SELECT mrz, barcode, yolo_labels FROM pki_validacion.pais WHERE codigo = %s',
+      (codigo,),
+      pais=pais
+    )
+  except Exception as e:
+    raise ValueError(f"No se pudo leer la configuracion del pais {codigo}: {e}") from e
+
+  if not row or len(row) < 3:
+    return None
+
+  try:
+    mrz = json.loads(row[0]) if row[0] else {}
+    barcode = json.loads(row[1]) if row[1] else {}
+  except (TypeError, ValueError) as e:
+    raise ValueError(f"Configuracion JSON invalida para el pais {codigo}: {e}") from e
+
+  labels = [label.strip().upper() for label in str(row[2] or '').split(',') if label.strip()]
+
+  return {
+    'mrz': mrz if isinstance(mrz, dict) else {},
+    'barcode': barcode if isinstance(barcode, dict) else {},
+    'yoloLabels': labels
+  }
+
+
+def insertMultiple(inserts, pais=None):
+  """Inserta varias filas en una sola transaccion.
+
+  Args:
+    inserts: iterable de (columns, table, values). Si `values` es callable, se
+      invoca con la lista de ids ya generados, para poder referenciar filas
+      anteriores dentro de la misma transaccion.
+  Returns:
+    list[int]: lastrowid de cada fila, en el mismo orden.
+  Raises:
+    Cualquier excepcion de MySQL/escape. En ese caso hace rollback.
+  """
+  conn = get_db(pais)
+  cursor = conn.cursor()
+  ids = []
+
+  try:
+    for columns, table, values in inserts:
+      if callable(values):
+        values = values(ids)
+      columnasStr = ','.join(columns)
+      placeHolderStr = ','.join(['%s' for _ in columns])
+      query = f"INSERT INTO {table} ({columnasStr}) VALUES ({placeHolderStr})"
+      _execute_query(cursor, query, values)
+      ids.append(cursor.lastrowid)
+
+    conn.commit()
+    return ids
+  except Exception:
+    try:
+      conn.rollback()
+    except Exception:
+      pass
+    raise
+  finally:
+    try:
+      cursor.close()
+    except Exception:
+      pass
+
 
 def comprobarProceso(id, pais=None):
   try:

@@ -2,6 +2,7 @@
 # ya usaba el proyecto: 50% para OCR y 51 para la zona MRZ.
 OCR_MATCH_THRESHOLD = 50
 MRZ_MATCH_THRESHOLD = 51
+OCR_AVERAGE_THRESHOLD = 51
 MRZ_VALID_SCORE_MIN = 51
 
 FIELD_LABELS = {
@@ -130,8 +131,6 @@ def evaluateField(mismatches, messages, field, source, providedValue, percentage
 
 def results(percent, validatioAttendance, checksDict):
 
-  print(checksDict)
-
   values = []
 
   totalPercent = 0
@@ -140,6 +139,9 @@ def results(percent, validatioAttendance, checksDict):
     values.append(value)
 
   valuesLength = len(values)
+
+  if valuesLength == 0:
+    return False, 'validación fallida', 0.0
 
   valuePercent = 100 / valuesLength
 
