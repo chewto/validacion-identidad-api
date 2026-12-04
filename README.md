@@ -128,6 +128,103 @@ tipo de documento tiene MRZ en ese lado y el MRZ extraido alcanza
 `validSide` conserva la regla actual. El frontend debe mostrar `mismatches` (o
 `messages`) aunque `validSide` sea `true`.
 
+## OCR local (PaddleOCR)
+
+El OCR de los documentos corre en este mismo aplicativo (`ocr_engine.py`) y ya
+no depende del microservicio `validacion-ocr-back`.
+
+- `POST /ocr/text`, `POST /ocr/yolo-ocr`, `POST /ocr/rotate` y `GET /ocr/status`
+  replican el contrato del microservicio y exigen token.
+- `POST /ocr/anverso` y `POST /ocr/reverso` calculan `ocr` y `textAngle` si el
+  cliente no los envía. Si los envía, se respetan (compatibilidad).
+- `POST /validation/process-revalidation` ejecuta YOLO y OCR en proceso; ya no
+  hace HTTP contra `/document/detection`, `/document/validate` ni `/rotate`.
+
+### Dependencias
+
+```bash
+pip install -r requirements.txt
+pip install --no-deps -r requirements-ocr.txt
+```
+
+`paddleocr==3.0.2` declara `paddlex[ie,multimodal,ocr]`, y el extra `ie`
+arrastra langchain/openai. Este aplicativo solo necesita el pipeline OCR, por
+eso `requirements.txt` instala `paddlex[ocr,multimodal]` y `paddleocr` se
+instala sin dependencias. El `Dockerfile` hace los dos pasos.
+
+Versiones clave (mismas que usaba el microservicio para mantener paridad):
+`paddlepaddle==3.0.0`, `paddlex==3.0.2`, `opencv-*==4.10.0.84`,
+`opt_einsum==3.3.0`, `huggingface-hub==0.33.0`, `numpy==2.1.3`,
+`protobuf==5.29.5`.
+
+### Variables de entorno
+
+| Variable | Default | Descripción |
+|---|---|---|
+| `OCR_LOCAL_ENABLED` | `1` | `0` deshabilita el motor local. |
+| `OCR_LANG` | `es` | Idioma de PaddleOCR. No cambiar sin probar paridad. |
+| `PADDLE_PDX_CACHE_HOME` | `~/.paddlex` / `/opt/paddlex-cache` en Docker | Caché de modelos. Se lee al importar `paddlex`. |
+| `PADDLE_PDX_MODEL_SOURCE` | `huggingface` | `bos` si HuggingFace no es accesible en build. |
+| `VALIDATION_BASE_URL` | `http://desarrollo.e-custodia.com` | Base del único self-call que queda (`/validation/revalidacion`). |
+
+### Modelos y build
+
+El `Dockerfile` es multi-stage, instala `libgomp1` (Paddle) y `libgl1`
+(OpenCV) y ejecuta `tools/preload_ocr_models.py` para hornear los modelos en
+`/opt/paddlex-cache`. En runtime se define `HF_HUB_OFFLINE=1`: si falta un
+modelo, el error debe verse en el build, no en la primera validación.
+
+Si Paddle y TensorFlow/PyTorch no pudieran convivir en el mismo proceso, la
+salida es aislar Paddle en un proceso/worker con la **misma imagen y venv**
+(no volver a un microservicio separado). La decisión se toma con la prueba:
+
+```bash
+OCR_PARITY=1 python -m unittest tests.test_ocr_parity -v
+```
+
+Preflight del servidor: `paddlepaddle` 3.0.0 necesita CPU con AVX
+(`lscpu | grep avx`) y `libgomp1` en la imagen. Sin AVX, Paddle no arranca.
+
+### Gunicorn
+
+Con OCR local se usa `worker_class = "gthread"` (la inferencia es CPU-bound y
+bloquearía eventlet), `workers = 2`, `threads = 4`, `timeout = 300`. Cada
+worker carga su propia copia del modelo: si la RAM es limitada, usar
+`workers = 1`. Con un solo worker también queda habilitado el WebSocket de
+progreso (ver más abajo).
+
+Medición local de referencia (Windows, CPU, `videos/test.jpg`): la primera
+inferencia tarda ~17 s porque incluye la carga del modelo; `yolo-ocr` sobre 14
+etiquetas tarda ~39 s; el RSS del proceso sube ~730 MB. Medir estos números en
+el servidor antes de fijar `workers`. El barrido de etiquetas es el costo
+dominante: si se necesita bajar latencia, se puede pasar una lista de
+`noOcrLabels` (FOTO, FIRMA, HUELLA, etc.) que no aportan texto, a costa de
+guardar menos entradas en `ocr_yolo`.
+
+### Ahorro de disco: torch CPU (default en Docker)
+
+En Linux, `torch==2.7.1` instalado desde PyPI arrastra `nvidia-*` y `triton`
+(varios GB) aunque la imagen no tenga GPU/CUDA. El `Dockerfile` instala por
+defecto `torch==2.7.1+cpu` y `torchvision==0.22.1+cpu` desde
+`https://download.pytorch.org/whl/cpu` usando un constraints temporal. Para
+una imagen con GPU:
+
+```bash
+docker build --build-arg TORCH_CPU=0 ...
+```
+
+En desarrollo local (Windows) los wheels de PyPI ya son CPU; no hace falta
+hacer nada. Si se quiere forzar en un venv:
+
+```bash
+pip install --index-url https://download.pytorch.org/whl/cpu \
+    torch==2.7.1+cpu torchvision==0.22.1+cpu
+```
+
+`torch==2.7.1` en `requirements.txt` queda satisfecho por `2.7.1+cpu` (PEP
+440), y `ultralytics`/`insightface` siguen funcionando en CPU. Verificar con
+`pip freeze | grep torch` y una inferencia YOLO antes de desplegar.
+
 ## Modelos ONNX para navegador
 
 Los modelos de deteccion de documentos (`colombia-v0.1.pt` y
@@ -148,6 +245,8 @@ publicacion en [`docs/onnx-models.md`](docs/onnx-models.md).
 
 ```bash
 pytest tests/test_db_tls.py     # contrato de la conexion TLS
+pytest tests/test_ocr_engine.py tests/test_ocr_fallback.py  # motor/rutas OCR local
+OCR_PARITY=1 pytest tests/test_ocr_parity.py                # requiere Paddle y videos/test.jpg
 ```
 
 `tests/` esta en `.gitignore`, asi que la suite no viaja en el repo ni corre en

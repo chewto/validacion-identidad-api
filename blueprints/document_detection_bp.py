@@ -102,33 +102,17 @@ def documentDetection():
         "recortes": crops
     }), 200
 
-@document_detection_bp.route('/validate', methods=['POST', 'GET'])
-@token_required
-def validate():
+def validarLadoDocumento(documentImage, selfie, name, surname, documentNumber,
+                         documentType, documentSide, country, ocr):
+  """Valida un lado del documento sin depender del contexto de Flask.
 
-  parsed = _parse_request(request)
-
-  selfie = parsed['persona_data']
-  documentImage = parsed['documento_data']
-  efirmaId = parsed['efirma_id']
-  name = parsed['nombre']
-  surname = parsed['apellido']
-  documentNumber = parsed['numero_documento']
-  documentType = parsed['tipo_documento']
-  documentSide = parsed['lado_documento']
-  country = parsed["user_country"]
-  tries = parsed["tries"]
-  ocr = parsed["ocr"]
-
+  Se extrajo del handler HTTP para poder reutilizarla desde
+  ``POST /validation/process-revalidation`` sin fabricar un JWT ni hacer una
+  peticion HTTP contra la propia aplicacion.
+  """
   print(country)
 
-
   confidenceThreshold = 0.65
-  
-
-
-  documentSide = request.args.get("side", None)
-
 
   resultsDict = {
     "barcode": None,
@@ -341,3 +325,21 @@ def validate():
     resultsDict['validSide'] = validSide
 
   return resultsDict
+
+
+@document_detection_bp.route('/validate', methods=['POST', 'GET'])
+@token_required
+def validate():
+  parsed = _parse_request(request)
+
+  return jsonify(validarLadoDocumento(
+    documentImage=parsed['documento_data'],
+    selfie=parsed['persona_data'],
+    name=parsed['nombre'],
+    surname=parsed['apellido'],
+    documentNumber=parsed['numero_documento'],
+    documentType=parsed['tipo_documento'],
+    documentSide=request.args.get("side", None),
+    country=parsed['user_country'],
+    ocr=parsed['ocr'],
+  ))

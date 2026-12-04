@@ -21,6 +21,8 @@ from utilities.progress_store import save_progress, get_progress, delete_progres
 import utilities.logs as logs
 import time
 import document_detection
+import ocr_engine
+from blueprints.document_detection_bp import validarLadoDocumento
 
 
 
@@ -1998,8 +2000,7 @@ def detectarLadosParaRecorte(arrays, yoloLabels, country):
 def process_revalidation():
 
     initTime = time.time()
-    baseRoute = 'http://desarrollo.e-custodia.com'
-    ocrUrl = f"{baseRoute}/validacion-ocr-back"
+    baseRoute = os.getenv('VALIDATION_BASE_URL', 'http://desarrollo.e-custodia.com')
     validateUrl = f"{baseRoute}/validacion-back"
 
     api_key = request.headers.get('X-Api-Key')
@@ -2057,6 +2058,7 @@ LIMIT 1
       idEvidence = validation[6]
       country = validation[7]
       yoloLabels = validation[8]
+      yoloLabels = [label.strip().upper() for label in str(yoloLabels).split(',') if label.strip()]
       validationPercent = validation[9]
       originalState = validation[10]
       
@@ -2074,38 +2076,35 @@ LIMIT 1
       frontImage = convert_to_base64(evidence[1])
       backImage = convert_to_base64(evidence[2])
 
-      sides = {"front": {}, "back": {}}
-      def getOrientation(image, side):
-          response = requests.post(f"{ocrUrl}/rotate", json={"image":image})
-          data = json.loads(response.text)
-          sides[side]['textAngle'] = data['textAngle']
+      arrays = {
+        "front": readDataURL(frontImage),
+        "back": readDataURL(backImage),
+      }
 
-      getOrientation(frontImage, 'front')
-      getOrientation(backImage, 'back')
+      sides, erroresDeteccion = detectarLadosParaRecorte(arrays, yoloLabels, country)
+
+      for key, imageData in (("front", frontImage), ("back", backImage)):
+        if sides[key].get("array") is not None:
+          sides[key]["image"] = imageData
+
+      if erroresDeteccion:
+        print(f"[revalidacion {id}] errores de deteccion: {erroresDeteccion}")
 
       ocr = {}
 
-      def getLabelCrop(image, country, side):
-        # `all=true` devuelve todas las ROIs detectadas, no solo documento y FOTO,
-        # para poder persistir despues los recortes de cada campo del documento.
-        response = requests.post(f"{validateUrl}/document/detection?all=true", json={"image":image, "country": country})
-        sides[side]['coords'] = json.loads(response.text)
-        sides[side]['image'] = image
-        # Los bounding boxes son absolutos respecto a la imagen original, por lo que
-        # hay que conservarla decodificada para recortar sobre ella.
-        sides[side]['array'] = readDataURL(image)
+      for key in ("front", "back"):
+        array = sides[key].get("array")
+        if array is None:
+          sides[key]["ocr"] = []
+          ocr[key] = []
+          continue
 
-
-      getLabelCrop(frontImage, country, 'front')
-      getLabelCrop(backImage, country, 'back')
-
-      def ocr_request(image, coords, noOCRLabels, side):
-        response = requests.post(f"{ocrUrl}/yolo-ocr", json={"image": image, "labels": coords, 'noOcrLabels': noOCRLabels})
-        sides[side]['ocr'] = json.loads(response.text)
-        ocr[side] = json.loads(response.text)
-
-      ocr_request(frontImage, sides['front']['coords'], '', 'front')
-      ocr_request(backImage, sides['back']['coords'], '', 'back')
+        sides[key]["ocr"] = ocr_engine.extract_by_labels(
+          array,
+          sides[key].get("coords"),
+          "",
+        )
+        ocr[key] = sides[key]["ocr"]
 
       documentValidation = {'front': {}, 'back': {}}
 
@@ -2123,25 +2122,26 @@ LIMIT 1
         continue
 
       documentDataStore = {'front': {}, 'back': {}}
+      selfieArray = readDataURL(selfieImage)
 
       for key in sides:
         side = "anverso" if key == 'front' else "reverso"
-        payload = {
-          "imagenPersona": selfieImage,
-          "imagen": sides[key]['image'],
-          "nombre": name,
-          "apellido": lastname,
-          "documento": documentNumber,
-          "tipoDocumento": documentType,
-          "ocr": sides[key]['ocr'],
-          "ladoDocumento": side,
-          "tries": 0,
-          "country": country,
-          # "textAngle": sides[key]['ocr']['textAngle']
-          "textAngle": 0
-        }
-        response = requests.post(f"{validateUrl}/document/validate?side={side}", json=payload)
-        responseJson = json.loads(response.text)
+        array = sides[key].get("array")
+
+        if array is None:
+          continue
+
+        responseJson = validarLadoDocumento(
+          documentImage=array,
+          selfie=selfieArray,
+          name=name,
+          surname=lastname,
+          documentNumber=documentNumber,
+          documentType=documentType,
+          documentSide=side,
+          country=country,
+          ocr=sides[key].get("ocr") or [],
+        )
         documentValidation[key] = responseJson
         responseJsonCopy = responseJson.copy()
         if 'image' in responseJsonCopy:
@@ -2160,8 +2160,8 @@ LIMIT 1
       checkValues = resJson['checkValues']
       checkValues['documentValidation'] = documentDataStore
 
-      # Recortes: se reaprovechan las coordenadas ya obtenidas en getLabelCrop,
-      # que se calcularon sobre la imagen original de cada lado. Antes se volvia a
+      # Recortes: se reaprovechan las coordenadas de la deteccion en proceso,
+      # calculadas sobre la imagen original de cada lado. Antes se volvia a
       # detectar sobre documentValidation['image'], que ya es un recorte del
       # documento, produciendo recortes doblemente recortados.
       recorteResult = persistirRecortes(sides, country, signerId, RECORTES_DIR,

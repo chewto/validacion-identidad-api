@@ -12,6 +12,7 @@ from lector_codigo import barcodeReader, barcodeSide, barcodereaderPath, rotateB
 from utilities.logs import addLog, checkLogsFile
 from utilities.name_search import searchId, searchName
 from ocr import comparacionOCR, validacionOCR, validarLadoDocumento, validateDocumentCountry, validateDocumentType, preprocessing
+import ocr_engine
 from mrz import MRZSide, aplicar_filtro_sharp, extractMRZ, mrzInfo, comparisonMRZInfo, validateMrz
 from expiry import expiryDateOCR, hasExpiryDate
 from reconocimiento import extractFaces, getFrames, orientacionImagen, recognize, verifyFaces, frame_to_dataurl
@@ -32,6 +33,67 @@ import request.controlador_db as controlador_db
 import cv2
 
 ocr_bp = Blueprint('ocr', __name__, url_prefix='/ocr')
+
+
+def _normalizar_ocr(ocr):
+    """Normaliza el OCR recibido del cliente a una lista de lineas."""
+    if not ocr:
+        return []
+    if isinstance(ocr, str):
+        return [linea for linea in ocr.split(',') if linea]
+    if isinstance(ocr, (list, tuple)):
+        return [str(linea) for linea in ocr if linea is not None]
+    return []
+
+
+def _resolver_ocr(documento, ocr, text_angle):
+    """Devuelve ``(lineas, angulo, origen)``.
+
+    - Si el cliente manda OCR, se respeta tal cual (compatibilidad).
+    - Si no, se calcula localmente con PaddleOCR sobre la imagen original.
+    - Si el motor falla, se devuelve lo que haya y se loguea; el flujo sigue
+      igual que cuando fallaba la llamada al microservicio externo.
+    """
+    lineas = _normalizar_ocr(ocr)
+    angulo = text_angle
+
+    if lineas:
+        return lineas, angulo, 'request'
+
+    try:
+        extraido = ocr_engine.extract_text(documento)
+        lineas = _normalizar_ocr(extraido.get('ocr'))
+        if angulo in (None, ''):
+            angulo = extraido.get('textAngle', 0)
+        return lineas, angulo, 'local'
+    except Exception as e:
+        print(f'[ocr] No se pudo extraer OCR local: {e}')
+        return lineas, angulo, 'error'
+
+
+def _decode_imagen_ocr(req, testing):
+    """Decodifica la imagen de las rutas de extraccion OCR.
+
+    Acepta ``multipart/form-data`` (``image``) con ``?testing=true`` o JSON con
+    ``{"image": dataURL}``, igual que el microservicio original.
+    """
+    if testing:
+        archivo = req.files.get('image')
+        if archivo is None:
+            raise ValueError("Falta el archivo 'image' en el form-data.")
+        imagen = fileCv2(archivo)
+    else:
+        body = req.get_json(silent=True) or {}
+        data_url = body.get('image')
+        if not data_url:
+            raise ValueError("Falta la clave 'image' en el JSON.")
+        imagen = readDataURL(data_url)
+
+    if imagen is None:
+        raise ValueError('La imagen no se pudo decodificar.')
+
+    return imagen
+
 
 # confidenceThreshold = 0.6
 @ocr_bp.route('/anverso', methods=['POST'])
@@ -54,6 +116,10 @@ def verificarAnverso():
     tries = parsed['tries']
     ocr =  parsed['ocr']
     textAngle = parsed['text_angle']
+
+    # Si el cliente no manda OCR (front nuevo o cliente interno), se calcula
+    # localmente con PaddleOCR sobre la imagen original antes de rotarla.
+    ocr, textAngle, ocrSource = _resolver_ocr(documentoData, ocr, textAngle)
 
     confidenceThreshold = 0.70 if tries >= 1 else 0.70
 
@@ -430,6 +496,7 @@ def verificarAnverso():
     resultsDict['mismatches'] = mismatches
     resultsDict['hasMismatch'] = len(mismatches) > 0
     resultsDict['messages'] = messages
+    resultsDict['ocrSource'] = ocrSource
 
     final_valid = (confidence <= confidenceThreshold and valid_side and faceDetected and len(messages) <= 0)
     resultsDict['validSide'] = bool(final_valid)
@@ -469,7 +536,7 @@ def verificarReverso():
         tries = request.form.get('tries')
         tries = int(tries)
         imagenDocumento = fileCv2(imagenDocumento)
-        ocr = request.form.get('ocr').split(',')
+        ocr = request.form.get('ocr')
         textAngle = request.form.get('textAngle')
     else:
         reqBody = request.get_json()
@@ -489,6 +556,9 @@ def verificarReverso():
         textAngle = reqBody.get('textAngle')
 
     notify_progress(efirmaId, 'start', 'Iniciando verificación del reverso...', status='processing', extra={'side': 'reverso'})
+
+    # OCR local si el cliente no lo manda; se hace antes de rotar la imagen.
+    ocr, textAngle, ocrSource = _resolver_ocr(imagenDocumento, ocr, textAngle)
 
     # resolution = 600 if tries <=1 else 1080
 
@@ -715,6 +785,7 @@ def verificarReverso():
     resultsDict['mismatches'] = mismatches
     resultsDict['hasMismatch'] = len(mismatches) > 0
     resultsDict['messages'] = messages
+    resultsDict['ocrSource'] = ocrSource
 
     resultsDict['validSide'] = validSide
     notify_progress(
@@ -727,6 +798,79 @@ def verificarReverso():
 
     return jsonify(resultsDict)
 
+
+
+# ─── Extraccion OCR local (equivalente a validacion-ocr-back) ────────────────
+
+@ocr_bp.route('/text', methods=['POST'])
+@token_required
+def ocrTexto():
+    """OCR de la imagen completa.
+
+    Contrato equivalente a ``POST {ocr_url}/ocr`` del microservicio.
+    """
+    testing = request.args.get('testing', 'false').lower() == 'true'
+
+    try:
+        imagen = _decode_imagen_ocr(request, testing)
+        return jsonify(ocr_engine.extract_text(imagen))
+    except Exception as e:
+        print(f'[ocr] /text fallo: {e}')
+        return jsonify({'error': str(e)}), 500
+
+
+@ocr_bp.route('/rotate', methods=['POST'])
+@token_required
+def ocrRotate():
+    """Angulo de orientacion del documento (y texto detectado)."""
+    testing = request.args.get('testing', 'false').lower() == 'true'
+
+    try:
+        imagen = _decode_imagen_ocr(request, testing)
+        return jsonify(ocr_engine.extract_rotate(imagen))
+    except Exception as e:
+        print(f'[ocr] /rotate fallo: {e}')
+        return jsonify({'error': str(e)}), 500
+
+
+@ocr_bp.route('/yolo-ocr', methods=['POST'])
+@token_required
+def ocrYolo():
+    """OCR por regiones YOLO.
+
+    Contrato equivalente a ``POST {ocr_url}/yolo-ocr``. Acepta tanto
+    ``[{"label", "crop"}]`` como el JSON de ``/document/detection?all=true``.
+    """
+    body = request.get_json(silent=True) or {}
+
+    try:
+        data_url = body.get('image')
+        if not data_url:
+            raise ValueError("Falta la clave 'image' en el JSON.")
+
+        labels = body.get('labels')
+        if labels is None:
+            raise ValueError("Falta la clave 'labels' en el JSON.")
+
+        imagen = readDataURL(data_url)
+        if imagen is None:
+            raise ValueError('La imagen no se pudo decodificar.')
+
+        return jsonify(ocr_engine.extract_by_labels(
+            imagen,
+            labels,
+            body.get('noOcrLabels', ''),
+        ))
+    except Exception as e:
+        print(f'[ocr] /yolo-ocr fallo: {e}')
+        return jsonify({'error': str(e)}), 500
+
+
+@ocr_bp.route('/status', methods=['GET'])
+@token_required
+def ocrStatus():
+    """Estado del motor OCR local (sin forzar la carga del modelo)."""
+    return jsonify(ocr_engine.status()), 200
 
 
 # nose usa

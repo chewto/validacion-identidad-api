@@ -1,0 +1,14 @@
+# OCR engine wrapper.
+#
+# `paddleocr==3.0.2` declara como dependencia `paddlex[ie,multimodal,ocr]`.
+# El extra `ie` arrastra langchain/openai (cientos de MB) que este aplicativo
+# NO usa: solo necesitamos el pipeline OCR. Por eso `paddlex[ocr,multimodal]`
+# se instala desde requirements.txt y este paquete se instala sin dependencias:
+#
+#     pip install -r requirements.txt
+#     pip install --no-deps -r requirements-ocr.txt
+#
+# El Dockerfile hace exactamente eso. Si se instala `paddleocr` sin
+# `--no-deps`, pip intentara resolver langchain/openai y el build se vuelve
+# mucho mas lento y pesado.
+paddleocr==3.0.2

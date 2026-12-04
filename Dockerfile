@@ -1,21 +1,66 @@
-FROM python:3.11-slim-bookworm
+# ─────────────────────────────────────────────────────────────────────────────
+# Build en dos etapas:
+#   builder  -> compila/descarga wheels (build-essential, cmake, headers)
+#   runtime  -> solo librerias compartidas + wheels + codigo + modelos OCR
+#
+# El OCR ahora corre en este mismo aplicativo (PaddleOCR), por lo que la imagen
+# necesita libgomp1 (OpenMP de Paddle) ademas de libgl1 (OpenCV no headless).
+# ─────────────────────────────────────────────────────────────────────────────
+FROM python:3.11-slim-bookworm AS builder
 
-# Instalamos las dependencias del sistema
-# Se añade build-essential para tener g++ y gcc
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     python3-dev \
     cmake \
     pkg-config \
     libssl-dev \
-    python3-opencv \
+    libmariadb-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+COPY requirements.txt requirements-ocr.txt ./
+
+# `paddlex[ocr,multimodal]` ya trae las dependencias del pipeline OCR.
+# `paddleocr` se instala aparte sin dependencias: su metadata pide
+# `paddlex[ie,...]`, y el extra `ie` arrastra langchain/openai que no usamos.
+#
+# Por defecto se instala torch/torchvision CPU: la imagen no tiene CUDA y los
+# wheels de PyPI arrastran nvidia-* + triton (varios GB). Para una imagen con
+# GPU: docker build --build-arg TORCH_CPU=0 ...
+ARG TORCH_CPU=1
+
+RUN mkdir -p /wheels
+
+RUN if [ "$TORCH_CPU" = "1" ]; then \
+        printf 'torch==2.7.1+cpu\ntorchvision==0.22.1+cpu\n' > /tmp/torch-cpu.txt && \
+        pip wheel --no-cache-dir --wheel-dir /wheels --find-links /wheels \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            -c /tmp/torch-cpu.txt torch==2.7.1 torchvision==0.22.1; \
+    fi
+
+RUN pip install --no-cache-dir --upgrade pip && \
+    if [ "$TORCH_CPU" = "1" ]; then \
+        pip wheel --no-cache-dir --wheel-dir /wheels --find-links /wheels \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            -c /tmp/torch-cpu.txt -r requirements.txt; \
+    else \
+        pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt; \
+    fi && \
+    pip wheel --no-cache-dir --wheel-dir /wheels --no-deps -r requirements-ocr.txt
+
+FROM python:3.11-slim-bookworm AS runtime
+
+# libgomp1  -> runtime de PaddlePaddle
+# libgl1    -> OpenCV (opencv-contrib-python, no headless)
+# libmariadb3 -> connector MariaDB
+# tesseract-ocr / ffmpeg -> MRZ y video (comportamiento previo)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 \
     libgl1 \
-    libopencv-dev \
-    python3-pil \
+    libmariadb3 \
     tesseract-ocr \
     ffmpeg \
-    libmariadb-dev-compat \
-    libmariadb-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /usr/src/app
@@ -27,11 +72,30 @@ WORKDIR /usr/src/app
 #            lo que se manifestaba como "HTTP 502 sin log legible".
 RUN mkdir -p /ssl /Logs/ekyc
 
-# Copiamos solo los requerimientos primero (buena práctica para la caché de Docker)
-COPY requirements.txt ./
+COPY --from=builder /wheels /wheels
+
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir /wheels/*.whl && \
+    pip install --no-cache-dir --force-reinstall --no-deps \
+        /wheels/opencv_contrib_python-4.10.0.84*.whl && \
+    rm -rf /wheels /root/.cache/pip
 
 COPY . .
+
+# La cache se lee al importar paddlex: debe existir como ENV antes del RUN.
+ENV PADDLE_PDX_CACHE_HOME=/opt/paddlex-cache \
+    PYTHONUNBUFFERED=1
+
+# Hornea los modelos en la imagen: runtime puede quedar sin red.
+# Si se necesita forzar BOS en vez de HuggingFace:
+#   docker build --build-arg PADDLE_PDX_MODEL_SOURCE=bos ...
+ARG PADDLE_PDX_MODEL_SOURCE=huggingface
+ENV PADDLE_PDX_MODEL_SOURCE=${PADDLE_PDX_MODEL_SOURCE}
+
+RUN python tools/preload_ocr_models.py && \
+    chmod -R a+rX /opt/paddlex-cache
+
+# A partir de aca no debe haber descargas de modelos en runtime.
+ENV HF_HUB_OFFLINE=1
 
 CMD ["gunicorn", "-c", "gunicorn_config.py", "main:app"]
