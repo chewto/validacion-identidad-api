@@ -36,7 +36,7 @@ RUN if [ "$TORCH_CPU" = "1" ]; then \
         printf 'torch==2.7.1+cpu\ntorchvision==0.22.1+cpu\n' > /tmp/torch-cpu.txt && \
         pip wheel --no-cache-dir --wheel-dir /wheels --find-links /wheels \
             --extra-index-url https://download.pytorch.org/whl/cpu \
-            -c /tmp/torch-cpu.txt torch==2.7.1 torchvision==0.22.1; \
+            -c /tmp/torch-cpu.txt --no-deps torch==2.7.1 torchvision==0.22.1; \
     fi
 
 RUN pip install --no-cache-dir --upgrade pip && \
