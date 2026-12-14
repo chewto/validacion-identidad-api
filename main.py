@@ -9,6 +9,7 @@ from flask_cors import CORS
 from blueprints.recognition_bp import recognition_bp
 from blueprints.time_log_bp import time_log_bp
 from blueprints.document_detection_bp import document_detection_bp
+from blueprints.document_guide_bp import document_guide_bp
 import utilities.logs as logs
 from reconocimiento import extractFaces, getFrames, faceDetection, movementDetection, frame_to_dataurl
 from document_detection import detectDocumentInFrames
@@ -51,6 +52,7 @@ app.register_blueprint(validation_bp)
 app.register_blueprint(country_bp)
 app.register_blueprint(logo_entidad_bp)
 app.register_blueprint(document_detection_bp)
+app.register_blueprint(document_guide_bp)
 app.register_blueprint(time_log_bp)
 app.register_blueprint(recognition_bp)
 app.register_blueprint(auth_bp)

@@ -1,5 +1,7 @@
 import os
 import re
+import threading
+from contextlib import contextmanager
 from typing import List, Optional
 from functools import lru_cache
 from ultralytics import YOLO
@@ -323,6 +325,14 @@ def checkModel(country):
   modelPath = documentDetection[country]["modelPath"]
   return hasModel, modelPath
 
+_MODEL_LOCKS = {}
+_MODEL_LOCKS_GUARD = threading.Lock()
+
+
+class ModelBusyError(Exception):
+  """El modelo no pudo atenderse dentro del tiempo de espera permitido."""
+
+
 @lru_cache(maxsize=None)
 def getYoloModel(modelPath):
   """
@@ -331,12 +341,76 @@ def getYoloModel(modelPath):
   """
   return YOLO(modelPath)
 
+
+def _getModelLock(modelPath):
+  with _MODEL_LOCKS_GUARD:
+    lock = _MODEL_LOCKS.get(modelPath)
+    if lock is None:
+      lock = threading.Lock()
+      _MODEL_LOCKS[modelPath] = lock
+    return lock
+
+
+@contextmanager
+def _modelInferenceSlot(modelPath, waitTimeout=None):
+  """Serializa el acceso al modelo.
+
+  Una instancia de Ultralytics no es segura para inferencias simultaneas. Las
+  rutas existentes esperan su turno; la guia usa un timeout corto y responde
+  ocupada para no acumular peticiones de baja prioridad.
+  """
+  lock = _getModelLock(modelPath)
+  acquired = lock.acquire(timeout=waitTimeout) if waitTimeout is not None else lock.acquire()
+  if not acquired:
+    raise ModelBusyError("model_busy")
+  try:
+    yield
+  finally:
+    lock.release()
+
+
 def yoloReader(img, modelPath):
   yoloModel = getYoloModel(modelPath)
 
-  results = yoloModel(img)[0]
+  with _modelInferenceSlot(modelPath):
+    results = yoloModel(img)[0]
 
   return results
+
+
+def detectDocumentObjects(img, classes, country, confidence=0.25, iou=0.45, waitTimeout=None):
+  """Devuelve detecciones con confianza para la guia en tiempo real.
+
+  Comparte el modelo y el mapeo de clases con `detection`, pero agrega la
+  confianza y las coordenadas normalizadas que necesita el cliente.
+  """
+  modelPath = documentDetection[country]['modelPath']
+  yoloModel = getYoloModel(modelPath)
+  with _modelInferenceSlot(modelPath, waitTimeout=waitTimeout):
+    results = yoloModel(img, conf=confidence, iou=iou, verbose=False)[0]
+
+  height, width = img.shape[:2]
+  detections = []
+  for box, score, cls in zip(results.boxes.xyxy, results.boxes.conf, results.boxes.cls):
+    x1, y1, x2, y2 = map(float, box)
+    index = int(cls)
+    label = classes[index] if index < len(classes) else str(index)
+    detections.append({
+      "label": label,
+      "confidence": float(score),
+      "box": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+      "normalized": {
+        "label": label,
+        "confidence": float(score),
+        "box": {
+          "x1": max(0.0, min(1.0, x1 / max(width, 1))),
+          "y1": max(0.0, min(1.0, y1 / max(height, 1))),
+          "x2": max(0.0, min(1.0, x2 / max(width, 1))),
+          "y2": max(0.0, min(1.0, y2 / max(height, 1))),
+        },
+      },
+    })
+  return detections
 
 def yoloTesting(img, modelPath, yoloLabels):
   results = yoloReader(img, modelPath)
@@ -683,7 +757,9 @@ def detectDocumentInFrames(frames: List[np.ndarray], confidence_threshold: float
 
         for country, model in models_cache.items():
             try:
-                results = model(frame)[0]
+                model_path = documentDetection[country]['modelPath']
+                with _modelInferenceSlot(model_path):
+                    results = model(frame)[0]
                 names = results.names
                 for box, cls, conf in zip(results.boxes.xyxy, results.boxes.cls, results.boxes.conf):
                     if conf >= confidence_threshold:
@@ -742,7 +818,8 @@ def detection(img, classes:list[str], country):
 
   yoloModel = getYoloModel(modelPath)
 
-  results = yoloModel(img)[0]
+  with _modelInferenceSlot(modelPath):
+    results = yoloModel(img)[0]
 
   data = []
   # labels = []
