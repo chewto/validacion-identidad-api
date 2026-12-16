@@ -2,6 +2,7 @@ import datetime
 import re
 import numpy as np
 from passporteye import read_mrz
+from passporteye.mrz.text import MRZ
 from utilities.check_result import testingCountry
 from ocr import validateDocumentCountry
 import pytesseract as tess
@@ -235,6 +236,41 @@ def mrzClean(mrz: str) -> str:
   cleanedMrz = mrz.translate(translationTable)
   return cleanedMrz
 
+def _extract_mrz_name_line(raw_text: str, mrz_type: str = '') -> str:
+    """Extrae únicamente la línea de nombres/apellidos del MRZ según su tipo (TD1/TD2/TD3)."""
+    if not raw_text:
+        return ''
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if not lines:
+        return ''
+    mrz_type_upper = (mrz_type or '').upper()
+    if mrz_type_upper == 'TD1' and len(lines) >= 3:
+        return lines[2]
+    if mrz_type_upper in ('TD2', 'TD3') and len(lines) >= 2:
+        return lines[1]
+    return lines[-1]
+
+
+def extractMRZFromText(ocr_text: str):
+    """Parsea texto plano extraído por PaddleOCR usando PassportEye (MRZ.from_ocr) sin pytesseract."""
+    if not ocr_text or not isinstance(ocr_text, str):
+        return None
+    lines = [
+        re.sub(r'\s+', '', line).upper()
+        for line in ocr_text.splitlines()
+        if line.strip()
+    ]
+    # Filtrar líneas candidatas a MRZ (contienen '<' o tienen longitud >= 28)
+    mrz_lines = [line for line in lines if '<' in line or len(line) >= 28]
+    if len(mrz_lines) < 2:
+        return None
+    cleaned_text = '\n'.join(mrz_lines[-3:])
+    mrz = MRZ.from_ocr(cleaned_text)
+    if mrz is not None and (mrz.valid_score or 0) > 0:
+        return mrz.to_dict()
+    return None
+
+
 def mrzInfo(mrz, searchTerm):
     # Split the searchTerm into words
     search_terms = [term.strip().upper() for term in searchTerm.split() if term.strip()]
@@ -252,6 +288,17 @@ def mrzInfo(mrz, searchTerm):
         if percent > best_percent:
           best_percent = percent
           best_match = part
+        # Si el token es mucho más largo que search (faltan separadores '<'), buscar mejor subcadena
+        if len(part) > len(search) + 2 and best_percent < 85:
+          min_w = max(1, len(search) - 1)
+          max_w = min(len(part), len(search) + 1)
+          for w in range(min_w, max_w + 1):
+            for start in range(len(part) - w + 1):
+              sub = part[start:start + w]
+              sub_percent = extraerPorcentaje(search, sub)
+              if sub_percent > best_percent:
+                best_percent = sub_percent
+                best_match = sub
       # Try joining with next part if not a good match
       if best_percent < 80:  # threshold, adjust as needed
         for i in range(len(mrz_parts) - 1):
@@ -269,6 +316,41 @@ def mrzInfo(mrz, searchTerm):
     return ' '.join(found)
 
 #REVISION
+# def _extract_mrz_name_line(raw_text: str, mrz_type: str = '') -> str:
+    """Extrae únicamente la línea de nombres/apellidos del MRZ según su tipo (TD1/TD2/TD3)."""
+    if not raw_text:
+        return ''
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if not lines:
+        return ''
+    mrz_type_upper = (mrz_type or '').upper()
+    if mrz_type_upper == 'TD1' and len(lines) >= 3:
+        return lines[2]
+    if mrz_type_upper in ('TD2', 'TD3') and len(lines) >= 2:
+        return lines[1]
+    return lines[-1]
+
+
+def extractMRZFromText(ocr_text: str):
+    """Parsea texto plano extraído por PaddleOCR usando PassportEye (MRZ.from_ocr) sin pytesseract."""
+    if not ocr_text or not isinstance(ocr_text, str):
+        return None
+    lines = [
+        re.sub(r'\s+', '', line).upper()
+        for line in ocr_text.splitlines()
+        if line.strip()
+    ]
+    # Filtrar líneas candidatas a MRZ (contienen '<' o tienen longitud >= 28)
+    mrz_lines = [line for line in lines if '<' in line or len(line) >= 28]
+    if len(mrz_lines) < 2:
+        return None
+    cleaned_text = '\n'.join(mrz_lines[-3:])
+    mrz = MRZ.from_ocr(cleaned_text)
+    if mrz is not None and (mrz.valid_score or 0) > 0:
+        return mrz.to_dict()
+    return None
+
+
 # def mrzInfo(mrz, searchTerm):
 
 #   found = []
@@ -358,11 +440,13 @@ def validateMrz(document, documentType, documentSide, nombre, apellido, userCoun
         if mrz == "No se pudo detectar MRZ válido en la imagen.":
             messages.append('No se pudo detecar el código mrz del documento.')
             mrz_raw = ''
+            mrz_name_line = ''
         else:
             mrz_raw = mrz.get('raw_text', '').replace('\n', '')
+            mrz_name_line = _extract_mrz_name_line(mrz.get('raw_text', ''), mrz.get('mrz_type', ''))
 
-        extract_name = mrzInfo(mrz=mrz_raw, searchTerm=nombre)
-        extract_lastname = mrzInfo(mrz=mrz_raw, searchTerm=apellido)
+        extract_name = mrzInfo(mrz=mrz_name_line, searchTerm=nombre)
+        extract_lastname = mrzInfo(mrz=mrz_name_line, searchTerm=apellido)
 
         name_mrz = comparisonMRZInfo([extract_name], nombre, 'name')
         lastname_mrz = comparisonMRZInfo([extract_lastname], apellido, 'surname')

@@ -1,4 +1,5 @@
 import base64
+import faulthandler
 import cv2
 import ffmpeg
 import hmac
@@ -17,6 +18,11 @@ import request.controlador_db as controlador_db
 from request.controlador_db import close_db_connections
 from utilities.utilidades import readDataURL
 import os
+
+# Un SIGSEGV de una libreria nativa (Paddle, TensorFlow, OpenCV, etc.) no
+# produce traceback Python. Esto deja la pila de cada hebra en el errorlog de
+# Gunicorn antes de que el worker termine, para poder ubicar el fallo real.
+faulthandler.enable(all_threads=True)
 
 # Directorio base de la aplicacion (independiente del CWD y del SO)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))

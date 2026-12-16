@@ -8,6 +8,8 @@
 # Con OCR local (PaddleOCR) en el mismo proceso:
 # - `eventlet` no es buena opción: la inferencia es CPU-bound y bloquea el hub
 #   de greenlets. Se usa `gthread` para que cada petición corra en un hilo real.
+# - El predictor de Paddle no debe usarse desde el hilo de una petición: cada
+#   worker lo crea y usa solo en el carril OCR dedicado de `ocr_engine.py`.
 # - Cada worker carga su propia copia del modelo OCR. 2 workers es el default;
 #   si la RAM del servidor es limitada, bajar a 1 worker.
 # - `timeout` se sube porque la primera inferencia puede tardar en cargar el

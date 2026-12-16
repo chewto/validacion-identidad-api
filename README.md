@@ -163,6 +163,8 @@ Versiones clave (mismas que usaba el microservicio para mantener paridad):
 |---|---|---|
 | `OCR_LOCAL_ENABLED` | `1` | `0` deshabilita el motor local. |
 | `OCR_LANG` | `es` | Idioma de PaddleOCR. No cambiar sin probar paridad. |
+| `OCR_TRACE` | `0` | `1` registra PID, hilo y duración de cada trabajo OCR en el errorlog. |
+| `OCR_JOB_TIMEOUT` | `280` | Segundos máximos que una petición espera al carril OCR. |
 | `PADDLE_PDX_CACHE_HOME` | `~/.paddlex` / `/opt/paddlex-cache` en Docker | Caché de modelos. Se lee al importar `paddlex`. |
 | `PADDLE_PDX_MODEL_SOURCE` | `huggingface` | `bos` si HuggingFace no es accesible en build. |
 | `VALIDATION_BASE_URL` | `http://desarrollo.e-custodia.com` | Base del único self-call que queda (`/validation/revalidacion`). |
@@ -192,6 +194,39 @@ bloquearía eventlet), `workers = 2`, `threads = 4`, `timeout = 300`. Cada
 worker carga su propia copia del modelo: si la RAM es limitada, usar
 `workers = 1`. Con un solo worker también queda habilitado el WebSocket de
 progreso (ver más abajo).
+
+### Estabilidad del OCR y crashes nativos
+
+El predictor de Paddle no es seguro para uso concurrente y tampoco debe
+crearse en una hebra para usarse desde otra (afinidad de hilo de oneDNN). Un
+lock de inferencia no resuelve ese segundo caso. Por eso cada worker tiene un
+carril con un único hilo propio: allí se construye el motor, se infiere, se
+convierte el resultado y se libera. Las hebras de Gunicorn solo encolan el
+trabajo y esperan; Gunicorn sigue usando `gthread` para atender las demás
+peticiones.
+
+`main.py` activa `faulthandler` en cada worker. Si una librería nativa produce
+un `SIGSEGV` (Gunicorn lo reporta como `code 139`), el errorlog
+(`/Logs/ekyc/gunicorn_error.log`) debe mostrar la pila Python de cada hebra.
+Para correlacionar el fallo con el OCR, activar `OCR_TRACE=1` de forma temporal
+en desarrollo.
+
+El diagnóstico por escenarios se ejecuta dentro del contenedor con los modelos
+ya precargados:
+
+```bash
+python tools/diagnose_ocr_crash.py --image videos/test.jpg
+```
+
+Cada escenario corre en un subproceso: Paddle solo en un hilo, uso desde otro
+hilo, llamadas concurrentes y OCR después de cargar TensorFlow/PyTorch. Un
+resultado `SIGSEGV` en `same-thread` apunta al motor o a la imagen del sistema;
+en `frameworks` apunta a la convivencia de runtimes nativos y requiere aislar
+Paddle en un proceso dedicado. La prueba de paridad real sigue siendo:
+
+```bash
+OCR_PARITY=1 python -m unittest tests.test_ocr_parity -v
+```
 
 Medición local de referencia (Windows, CPU, `videos/test.jpg`): la primera
 inferencia tarda ~17 s porque incluye la carga del modelo; `yolo-ocr` sobre 14
@@ -235,17 +270,67 @@ sigue usando los `.pt`; estos ONNX son artefactos derivados y no se versionan
 
 ```bash
 python scripts/export_onnx.py     # genera models/onnx/*.onnx + metadata.json + README.md
-python scripts/verify_onnx.py     # paridad ONNX vs PyTorch y NMS sobre imagenes reales
+
+# Variante INT8 de Colombia (~20 MB) para pruebas en el navegador:
+python scripts/export_onnx.py --models models/colombia-v0.1.pt --int8 \
+  --calib-dir ../entrenamiento/datasets/colombia/train/images
+
+# Variante INT8 de Honduras (~29 MB); exclude-head + reduce-range mejora la fidelidad:
+python scripts/export_onnx.py --models models/honduras-v0.1.pt --int8 \
+  --exclude-head --reduce-range \
+  --calib-dir ../dataset-maker/datasets/Honduras/DNI/images/train
+
+python scripts/verify_onnx.py --report models/onnx/verification_report.json
+python scripts/verify_onnx.py --only honduras-v0.1.onnx honduras-v0.1-int8.onnx \
+  --images ../dataset-maker/datasets/Honduras/DNI/images/val \
+  --report models/onnx/verification_report_honduras.json
 ```
+
+El INT8 usa cuantizacion QDQ calibrada y mantiene la entrada/salida `float32`,
+asi que el preprocesado del navegador no cambia. La verificacion INT8 exige
+recall/precision >= 0.90, recall de clases contenedor >= 0.99 y una variacion
+de confianza acotada frente a FP32. Colombia queda en ~0.93 de recall/precision
+y Honduras en ~0.91/0.98; ambos conservan el 100 % de los contenedores.
 
 Contrato de entrada/salida, ejemplo completo en JavaScript y comandos de
 publicacion en [`docs/onnx-models.md`](docs/onnx-models.md).
+
+## Guia de captura en tiempo real
+
+El backend puede guiar la captura del documento sin que el navegador descargue
+YOLO. Usa los modelos `.pt` de `models/` y las clases YOLO del pais. El modulo
+`document_guide.py` contiene los perfiles, las reglas de encuadre/calidad y los
+tokens firmados; `blueprints/document_guide_bp.py` expone las rutas.
+
+- `POST /document/guide/sessions`: crea una sesion para `country`,
+  `documentType`, `side`, `width` y `height`. Devuelve `guideToken`,
+  `sessionId`, objetivo y limites.
+- `POST /document/guide/sessions/<id>/frames`: recibe un JPEG reducido y el
+  `guideToken`. Devuelve el codigo de guia, el encaje y un token renovado.
+- `POST /document/guide/sessions/<id>/capture`: recibe la foto completa. Si
+  pasa las mismas reglas sobre la imagen final devuelve `accepted: true` y la
+  deteccion que usara el OCR; si no, un motivo y un token para reintentar.
+
+La sesion no se guarda en un almacen compartido. Es un token firmado con una
+clave derivada de `SECRET_KEY`, audiencia propia y expiracion fija (180 s). No
+sirve como token de `Authorization`. El estado `stableSince` solo lo modifica
+el servidor. La ausencia de almacenamiento compartido permite que la peticion
+caiga en cualquiera de los workers de Gunicorn.
+
+Para no saturar el mismo proceso que atiende OCR y validacion, cada modelo usa
+un lock de inferencia. La guia espera como maximo 2 segundos y, si el modelo
+esta ocupado, responde 503 con `Retry-After`. Los frames no se guardan ni se
+registran; solo se procesan en memoria.
+
+El frontend debe enviar `VITE_DOCUMENT_GUIDE_ENGINE=server`. El motor ONNX del
+navegador se conserva en el repositorio, pero no se activa en ese modo.
 
 ## Pruebas
 
 ```bash
 pytest tests/test_db_tls.py     # contrato de la conexion TLS
 pytest tests/test_ocr_engine.py tests/test_ocr_fallback.py  # motor/rutas OCR local
+pytest tests/test_document_guide.py                       # guia en tiempo real (detector simulado)
 OCR_PARITY=1 pytest tests/test_ocr_parity.py                # requiere Paddle y videos/test.jpg
 ```
 
