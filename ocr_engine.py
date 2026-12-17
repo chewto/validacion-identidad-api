@@ -178,11 +178,28 @@ def _build_engine():
     if cache_home:
         os.environ["PADDLE_PDX_CACHE_HOME"] = cache_home
 
+    # Evitar segfaults (SIGSEGV / code 139) en Linux por oneDNN/MKL-DNN y
+    # contencion de hilos OpenMP entre Paddle, PyTorch y OpenCV.
+    enable_mkldnn = _as_bool(os.getenv("OCR_ENABLE_MKLDNN"), False)
+    if not enable_mkldnn:
+        os.environ.setdefault("FLAGS_use_mkldnn", "0")
+
+    cpu_threads_raw = (os.getenv("OCR_CPU_THREADS") or "2").strip()
+    try:
+        cpu_threads = max(1, int(cpu_threads_raw))
+    except ValueError:
+        cpu_threads = 2
+
     # Import local a proposito: no cargar Paddle al importar este modulo.
     from paddleocr import PaddleOCR
 
     lang = (os.getenv("OCR_LANG") or "es").strip() or "es"
-    return PaddleOCR(use_textline_orientation=True, lang=lang)
+    return PaddleOCR(
+        use_textline_orientation=True,
+        lang=lang,
+        enable_mkldnn=enable_mkldnn,
+        cpu_threads=cpu_threads,
+    )
 
 
 def _lane_engine(state: Optional[_LaneState] = None):

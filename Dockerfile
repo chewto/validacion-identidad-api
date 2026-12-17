@@ -83,8 +83,15 @@ RUN pip install --no-cache-dir --upgrade pip && \
 COPY . .
 
 # La cache se lee al importar paddlex: debe existir como ENV antes del RUN.
+# Limitar hilos nativos y desactivar MKL-DNN para evitar SIGSEGV (code 139)
+# bajo Gunicorn/Linux cuando conviven Paddle, PyTorch y OpenCV.
 ENV PADDLE_PDX_CACHE_HOME=/opt/paddlex-cache \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    FLAGS_use_mkldnn=0 \
+    OCR_ENABLE_MKLDNN=0
 
 # Hornea los modelos en la imagen: runtime puede quedar sin red.
 # Si se necesita forzar BOS en vez de HuggingFace:
