@@ -26,9 +26,9 @@ def _parse_request(req):
         efirma_id = body.get('id')
         imagen_persona = req.files.get('imagenPersona')
         imagen_documento = req.files.get('imagen')
-        ocr_raw = body.get('ocr')
+        ocr_raw = body.get('ocrText') or body.get('ocr')
         ocr = ocr_raw.split(',') if ocr_raw else []
-        text_angle = body.get('textAngle')
+        text_angle = body.get('angulo') if body.get('angulo') is not None else body.get('textAngle')
         tries = int(body.get('tries') or 0)
         all_frames_raw = req.files.getlist('allFrames')
         # lectura de imágenes para testing
@@ -40,8 +40,8 @@ def _parse_request(req):
         efirma_id = body.get('id')
         imagen_persona = body.get('imagenPersona')
         imagen_documento = body.get('imagen')
-        ocr = body.get('ocr') or []
-        text_angle = body.get('textAngle')
+        ocr = body.get('ocrText') or body.get('ocr') or []
+        text_angle = body.get('angulo') if body.get('angulo') is not None else body.get('textAngle')
         tries = int(body.get('tries') or 0)
         all_frames_raw = body.get('allFrames')
         # lectura de imágenes para producción (data URLs)

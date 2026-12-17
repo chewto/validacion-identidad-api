@@ -12,7 +12,6 @@ from lector_codigo import barcodeReader, barcodeSide, barcodereaderPath, rotateB
 from utilities.logs import addLog, checkLogsFile
 from utilities.name_search import searchId, searchName
 from ocr import comparacionOCR, validacionOCR, validarLadoDocumento, validateDocumentCountry, validateDocumentType, preprocessing
-import ocr_engine
 from mrz import MRZSide, aplicar_filtro_sharp, extractMRZ, mrzInfo, comparisonMRZInfo, validateMrz
 from expiry import expiryDateOCR, hasExpiryDate
 from reconocimiento import extractFaces, getFrames, orientacionImagen, recognize, verifyFaces, frame_to_dataurl
@@ -44,31 +43,6 @@ def _normalizar_ocr(ocr):
     if isinstance(ocr, (list, tuple)):
         return [str(linea) for linea in ocr if linea is not None]
     return []
-
-
-def _resolver_ocr(documento, ocr, text_angle):
-    """Devuelve ``(lineas, angulo, origen)``.
-
-    - Si el cliente manda OCR, se respeta tal cual (compatibilidad).
-    - Si no, se calcula localmente con PaddleOCR sobre la imagen original.
-    - Si el motor falla, se devuelve lo que haya y se loguea; el flujo sigue
-      igual que cuando fallaba la llamada al microservicio externo.
-    """
-    lineas = _normalizar_ocr(ocr)
-    angulo = text_angle
-
-    if lineas:
-        return lineas, angulo, 'request'
-
-    try:
-        extraido = ocr_engine.extract_text(documento)
-        lineas = _normalizar_ocr(extraido.get('ocr'))
-        if angulo in (None, ''):
-            angulo = extraido.get('textAngle', 0)
-        return lineas, angulo, 'local'
-    except Exception as e:
-        print(f'[ocr] No se pudo extraer OCR local: {e}')
-        return lineas, angulo, 'error'
 
 
 def _decode_imagen_ocr(req, testing):
@@ -114,12 +88,8 @@ def verificarAnverso():
     numeroDocumento = parsed['numero_documento']
     userCountry = parsed['user_country']
     tries = parsed['tries']
-    ocr =  parsed['ocr']
+    ocr = _normalizar_ocr(parsed['ocr'])
     textAngle = parsed['text_angle']
-
-    # Si el cliente no manda OCR (front nuevo o cliente interno), se calcula
-    # localmente con PaddleOCR sobre la imagen original antes de rotarla.
-    ocr, textAngle, ocrSource = _resolver_ocr(documentoData, ocr, textAngle)
 
     confidenceThreshold = 0.70 if tries >= 1 else 0.70
 
@@ -496,7 +466,6 @@ def verificarAnverso():
     resultsDict['mismatches'] = mismatches
     resultsDict['hasMismatch'] = len(mismatches) > 0
     resultsDict['messages'] = messages
-    resultsDict['ocrSource'] = ocrSource
 
     final_valid = (confidence <= confidenceThreshold and valid_side and faceDetected and len(messages) <= 0)
     resultsDict['validSide'] = bool(final_valid)
@@ -536,8 +505,8 @@ def verificarReverso():
         tries = request.form.get('tries')
         tries = int(tries)
         imagenDocumento = fileCv2(imagenDocumento)
-        ocr = request.form.get('ocr')
-        textAngle = request.form.get('textAngle')
+        ocr = request.form.get('ocrText') or request.form.get('ocr')
+        textAngle = request.form.get('angulo') if request.form.get('angulo') is not None else request.form.get('textAngle')
     else:
         reqBody = request.get_json()
         efirmaId = reqBody.get('id')
@@ -552,13 +521,12 @@ def verificarReverso():
         tries = reqBody.get('tries')
         tries = int(tries)
         imagenDocumento = readDataURL(imagenDocumento)
-        ocr = reqBody.get('ocr')
-        textAngle = reqBody.get('textAngle')
+        ocr = reqBody.get('ocrText') or reqBody.get('ocr')
+        textAngle = reqBody.get('angulo') if reqBody.get('angulo') is not None else reqBody.get('textAngle')
 
     notify_progress(efirmaId, 'start', 'Iniciando verificación del reverso...', status='processing', extra={'side': 'reverso'})
 
-    # OCR local si el cliente no lo manda; se hace antes de rotar la imagen.
-    ocr, textAngle, ocrSource = _resolver_ocr(imagenDocumento, ocr, textAngle)
+    ocr = _normalizar_ocr(ocr)
 
     # resolution = 600 if tries <=1 else 1080
 
@@ -785,7 +753,6 @@ def verificarReverso():
     resultsDict['mismatches'] = mismatches
     resultsDict['hasMismatch'] = len(mismatches) > 0
     resultsDict['messages'] = messages
-    resultsDict['ocrSource'] = ocrSource
 
     resultsDict['validSide'] = validSide
     notify_progress(
